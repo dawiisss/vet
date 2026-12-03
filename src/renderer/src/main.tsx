@@ -10,14 +10,14 @@ useConfigStore.getState().initialize();
 // Initialize clipboard history from disk
 useClipboardStore.getState().initialize();
 
-import { useTabStore } from "./features/terminal/useTabStore";
+import { useTabStore, subscribeToSessionAutosave } from "./features/terminal/useTabStore";
 
-// Subscribe to tab store changes and save session
-useTabStore.subscribe((state, previous) => {
-  if (!window.terminalApi || !state.tabsReady || state.isDetached) return;
-  if (previous.tabsReady && state.tabs === previous.tabs && state.activeTabId === previous.activeTabId) return;
-  void window.terminalApi.saveSession({ tabs: state.tabs, activeTabId: state.activeTabId })
-    .catch((error: unknown) => console.error("Could not send workspace snapshot:", error));
+subscribeToSessionAutosave();
+useConfigStore.subscribe((state, previous) => {
+  if (state.config.maxActiveTerminals !== previous.config.maxActiveTerminals) {
+    const tabs = useTabStore.getState();
+    tabs.setActiveTabId(tabs.activeTabId);
+  }
 });
 
 ReactDOM.createRoot(document.getElementById("root")!).render(

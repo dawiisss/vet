@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.5.5] - 2026-12-03
+
+### Security
+
+- SFTP now fails closed if its known-hosts file cannot be read or a new host key cannot be saved. Temporary passwords are tied to the connection revision and cleared after use or expiry.
+
+### Fixed
+
+- Failed editor reads no longer leave a writable empty buffer. Floating-editor saves are serialized, and local and SFTP writes share the same UTF-8 byte limit as reads.
+- A failed workspace restore pauses autosave until recovery or an explicit reset. An intentionally empty layout stays empty, and unreadable profile files are no longer treated as empty.
+- Tab creation, selection, closing, and transfer now share the same foreground and hibernation logic, including in detached windows.
+- Source Control shows staged and unstaged diffs separately and opens untracked files as text. Find in Files resolves the terminal’s current directory for each search.
+- Restored the embedded browser’s bundled preload and corrected the default terminal shell on Windows.
+- Terminal history now handles logging changes and unavailable SQLite storage more reliably. System Monitor reports Electron memory in the correct units.
+
 ## [1.5.4] - 2026-11-25
 
 ### Security

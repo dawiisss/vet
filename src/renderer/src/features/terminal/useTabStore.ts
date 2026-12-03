@@ -1,8 +1,8 @@
 import { create } from "zustand";
-import { leafNode, browserLeafNode } from "./splitTree";
+import { leafNode, browserLeafNode, collectTerminalIds } from "./splitTree";
 import type { SplitNode } from "./splitTree";
 import {
-  setActiveTabIdAction,
+  retrySessionRestoreAction,
   initializeTabsAction,
   loadProfileStateAction,
   onReattachTabAction,
@@ -29,7 +29,9 @@ import {
   openEditorInNewTabAction,
 } from "./actions/splitActions";
 import { detachTabAction, reattachMeAction } from "./actions/windowActions";
-import { hasPendingTabOperation } from "./tabLifecycle";
+import { useConfigStore } from "../settings/useConfigStore";
+import { destroyTerminalCache } from "./hooks/useTerminal";
+import { hasPendingTabOperation, isWorkspaceLocked } from "./tabLifecycle";
 
 export interface TabState {
   id: string;
@@ -48,6 +50,7 @@ export interface DragState {
 export interface TabStore {
   tabs: TabState[];
   tabsReady: boolean;
+  sessionRecoveryError: string | null;
   activeTabId: string | null;
   isDetached: boolean;
   detachedTabId: string | null;
@@ -77,7 +80,9 @@ export interface TabStore {
   setTabs: (tabs: TabState[] | ((prev: TabState[]) => TabState[])) => void;
 
   // Logical Actions
-  initializeTabs: () => void;
+  initializeTabs: () => Promise<void>;
+  retrySessionRestore: () => Promise<void>;
+  useCurrentWorkspace: () => void;
   loadProfileState: (state: unknown) => Promise<boolean>;
   onReattachTab: () => () => void;
   pollTabLabels: () => () => void;
@@ -116,12 +121,52 @@ export type TabStoreSet = (
 ) => void;
 export type TabStoreGet = () => TabStore;
 
-export const useTabStore = create<TabStore>((set, get) => {
+export const useTabStore = create<TabStore>((commit, get) => {
+  // Commit tab membership, selection and hibernation together for every layout action.
+  const set: TabStoreSet = (update) => {
+    const previous = get();
+    const change = typeof update === "function" ? update(previous) : update;
+    const tabs = change.tabs ?? previous.tabs;
+    if (change === previous) return;
+    const layoutChanged = tabs !== previous.tabs && (tabs.length !== previous.tabs.length ||
+      tabs.some((tab, i) => tab.id !== previous.tabs[i]?.id || tab.root !== previous.tabs[i]?.root));
+    if (change.activeTabId === undefined && !layoutChanged) {
+      commit(change);
+      return;
+    }
+    const activeId = change.activeTabId === undefined ? previous.activeTabId : change.activeTabId;
+    const terminals = new Map(tabs.map((tab) => [tab.id, collectTerminalIds(tab.root)]));
+    const order = [...new Set([activeId, ...(change.tabActivationOrder ?? previous.tabActivationOrder), ...terminals.keys()])]
+      .filter((id): id is string => id !== null && terminals.has(id));
+    const sleeping = new Set((change.hibernatedTabIds ?? previous.hibernatedTabIds)
+      .filter((id) => id !== activeId && terminals.get(id)?.length));
+    const limit = useConfigStore.getState().config.maxActiveTerminals ?? 4;
+    let awake = 0;
+    for (const id of order) {
+      const termIds = terminals.get(id)!;
+      if (!termIds.length || sleeping.has(id)) continue;
+      awake++;
+      if (limit > 0 && awake > limit) {
+        sleeping.add(id);
+        termIds.forEach(destroyTerminalCache);
+      }
+    }
+    commit({ ...change, tabActivationOrder: order, hibernatedTabIds: [...sleeping] });
+    const foreground = activeId ? terminals.get(activeId) ?? [] : [];
+    const oldTab = previous.tabs.find((tab) => tab.id === previous.activeTabId);
+    const oldForeground = oldTab ? collectTerminalIds(oldTab.root) : [];
+    if (activeId !== previous.activeTabId || foreground.length !== oldForeground.length ||
+        foreground.some((id, index) => id !== oldForeground[index])) {
+      void window.terminalApi?.setForeground(foreground).catch((error: unknown) =>
+        console.error("Failed to set foreground terminals:", error));
+    }
+  };
   const initializedRef = { current: false };
 
   return {
     tabs: [],
     tabsReady: false,
+    sessionRecoveryError: null,
     activeTabId: null,
     isDetached: false,
     detachedTabId: null,
@@ -135,9 +180,16 @@ export const useTabStore = create<TabStore>((set, get) => {
 
     // Helper implementations
     generateTabId: () => {
-      const currentId = get().nextTabId;
-      set({ nextTabId: currentId + 1 });
-      return `tab-${currentId}`;
+      const { tabs, nextTabId, detachedTabId } = get();
+      const used = new Set(tabs.map((tab) => tab.id));
+      let number = nextTabId;
+      let id: string;
+      do {
+        id = `tab-${number}`;
+        number = number < Number.MAX_SAFE_INTEGER ? number + 1 : 1;
+      } while (used.has(id) || id === detachedTabId);
+      set({ nextTabId: number });
+      return id;
     },
     newTabState: (tabId: string, terminalId: string, label?: string) => ({
       id: tabId,
@@ -175,7 +227,7 @@ export const useTabStore = create<TabStore>((set, get) => {
             ? dragState(state.dragState)
             : dragState,
       })),
-    setActiveTabId: (id) => setActiveTabIdAction(set, get, id),
+    setActiveTabId: (activeTabId) => set({ activeTabId }),
     setTabs: (tabs) => {
       if (hasPendingTabOperation()) return;
       set((state) => ({
@@ -184,6 +236,10 @@ export const useTabStore = create<TabStore>((set, get) => {
     },
 
     initializeTabs: () => initializeTabsAction(set, get, initializedRef),
+    retrySessionRestore: () => retrySessionRestoreAction(set, get),
+    useCurrentWorkspace: () => {
+      if (get().tabsReady && !isWorkspaceLocked()) set({ sessionRecoveryError: null });
+    },
     loadProfileState: (state) => loadProfileStateAction(set, get, state),
     onReattachTab: () => onReattachTabAction(set, get),
     pollTabLabels: () => pollTabLabelsAction(set, get),
@@ -212,3 +268,13 @@ export const useTabStore = create<TabStore>((set, get) => {
     reorderTabs: (draggedTabId, targetTabId) => reorderTabsAction(set, get, draggedTabId, targetTabId),
   };
 });
+
+export function subscribeToSessionAutosave(): () => void {
+  return useTabStore.subscribe((state, previous) => {
+    if (!window.terminalApi || !state.tabsReady || state.isDetached || state.sessionRecoveryError !== null) return;
+    if (previous.sessionRecoveryError === null &&
+        state.tabs === previous.tabs && state.activeTabId === previous.activeTabId) return;
+    void window.terminalApi.saveSession({ tabs: state.tabs, activeTabId: state.activeTabId })
+      .catch((error: unknown) => console.error("Could not send workspace snapshot:", error));
+  });
+}

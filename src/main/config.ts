@@ -1,3 +1,4 @@
+import { defaultShell } from "./defaultShell";
 import { app, BrowserWindow, shell, ipcMain, safeStorage } from "electron";
 import * as path from "path";
 import { randomUUID } from "node:crypto";
@@ -54,7 +55,7 @@ const CONFIG_DIR = path.join(app.getPath("home"), ".config", "vet");
 export const CONFIG_FILE = path.join(CONFIG_DIR, "config.json5");
 
 const DEFAULT_CONFIG: any = {
-  shell: process.env.SHELL || "/bin/bash",
+  shell: defaultShell(),
   fontFamily: 'JetBrains Mono, "Fira Code", monospace',
   fontSize: 14,
   opacity: 1.0,
@@ -127,7 +128,7 @@ const DEFAULT_CONFIG: any = {
     {
       id: "default",
       name: "Default Shell",
-      shell: process.env.SHELL || "/bin/bash",
+      shell: defaultShell(),
       args: [],
       cwd: "~",
     },

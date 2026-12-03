@@ -93,3 +93,29 @@ test("editor buffers are read-only while a window transfer is pending", async ()
   await act(async () => { transfer.release(); });
   expect(screen.getByTestId("editor")).not.toHaveAttribute("readonly");
 });
+
+test("a failed tab read leaves no writable document and retries the literal contents", async () => {
+  const props = editorProps();
+  const text = "Error: Failed to read file. This is the actual file.";
+  (window.workspaceApi.readFile as jest.Mock).mockRejectedValueOnce(new Error("Read denied")).mockResolvedValueOnce(text);
+  await act(async () => { render(<EditorView {...props} />); });
+  expect(screen.getByRole("alert")).toHaveTextContent("Read denied");
+  expect(screen.queryByTestId("editor")).toBeNull();
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  expect(getEditorDocument(props.editorId, props.filePath)).toBeUndefined();
+  expect(window.workspaceApi.writeFile).not.toHaveBeenCalled();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
+  expect(screen.getByTestId("editor")).toHaveValue(text);
+});
+
+test("a staged deletion displays its diff even though its working file is missing", async () => {
+  const props = editorProps();
+  (window.workspaceApi.readFile as jest.Mock).mockRejectedValue(new Error("Missing"));
+  window.workspaceApi.getGitDiff = jest.fn(async () => "-removed line");
+  await act(async () => { render(<EditorView {...props} editorOptions={{ view: "git-diff", diffScope: "staged" }} />); });
+  expect(window.workspaceApi.getGitDiff).toHaveBeenCalledWith("", props.filePath, "staged");
+  expect(screen.getByText("-removed line")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Edit" }));
+  expect(screen.queryByTestId("editor")).toBeNull();
+  expect(screen.getByRole("alert")).toHaveTextContent("Missing");
+});

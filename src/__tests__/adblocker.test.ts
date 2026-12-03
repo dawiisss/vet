@@ -1,6 +1,8 @@
 import { registerAdblockerIpcHandlers, cleanupAdblocker, initAdblocker } from "../main/adblocker";
 import { ipcMain } from "electron";
 import { promises as fs } from "fs";
+import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 jest.mock("electron", () => {
   const mSession = {
@@ -14,6 +16,7 @@ jest.mock("electron", () => {
     },
     BrowserWindow: {
       getAllWindows: jest.fn(() => []),
+      fromWebContents: jest.fn(() => ({})),
     },
     ipcMain: {
       handle: jest.fn(),
@@ -65,6 +68,12 @@ describe("adblocker", () => {
     expect(ipcMain.handle).toHaveBeenCalledWith("adblocker:toggle", expect.any(Function));
     expect(ipcMain.handle).toHaveBeenCalledWith("adblocker:get-stats", expect.any(Function));
     expect(ipcMain.handle).toHaveBeenCalledWith("adblocker:clear-stats", expect.any(Function));
+  });
+
+  it("returns a file URL for the dedicated browser preload", () => {
+    registerAdblockerIpcHandlers(() => null);
+    const call = (ipcMain.handle as jest.Mock).mock.calls.find(([name]) => name === "adblocker:get-app-preload-path")!;
+    expect(fileURLToPath(call[1]({ sender: {} }))).toBe(resolve(__dirname, "../preload/browser.js"));
   });
 
   it("can initialize blocker and write to cache", async () => {

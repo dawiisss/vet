@@ -176,14 +176,15 @@ export default function GitPanel({
     }
   };
 
-  const handleOpenDiff = (filePath: string) => {
+  const openChange = (filePath: string, diffScope?: GitDiffScope) => {
+    const options: EditorOpenOptions = diffScope ? { view: "git-diff", diffScope } : { view: "text" };
     const fullPath = gitStatus?.repoRoot ? `${gitStatus.repoRoot}/${filePath}` : filePath;
     if (onViewFile) {
-      onViewFile(fullPath, undefined, { view: "git-diff" });
+      onViewFile(fullPath, undefined, options);
     } else {
       window.dispatchEvent(
         new CustomEvent("vet:open-editor", {
-          detail: { filePath: fullPath, sshHostId: null, view: "git-diff" },
+          detail: { filePath: fullPath, sshHostId: null, ...options },
         }),
       );
     }
@@ -502,7 +503,7 @@ export default function GitPanel({
                   }}
                 >
                   <div
-                    onClick={() => handleOpenDiff(f.path)}
+                    onClick={() => openChange(f.path, "staged")}
                     style={{
                       display: "flex",
                       alignItems: "center",
@@ -596,7 +597,7 @@ export default function GitPanel({
                   }}
                 >
                   <div
-                    onClick={() => handleOpenDiff(f.path)}
+                    onClick={() => openChange(f.path, "unstaged")}
                     style={{
                       display: "flex",
                       alignItems: "center",
@@ -663,7 +664,7 @@ export default function GitPanel({
                   }}
                 >
                   <div
-                    onClick={() => handleOpenDiff(f.path)}
+                    onClick={() => openChange(f.path)}
                     style={{
                       display: "flex",
                       alignItems: "center",

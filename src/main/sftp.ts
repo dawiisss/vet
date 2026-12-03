@@ -5,6 +5,7 @@ import * as fsSync from "fs";
 import * as path from "path";
 import os from "os";
 import { createHash, randomUUID } from "node:crypto";
+import { MAX_EDITOR_FILE_BYTES } from "./editorFile";
 import { getConfig, onConfigChanged } from "./config";
 import { sortDirectoryItems } from "../shared/utils/pathUtils";
 import { isTrustedSender } from "./ipc/ipcUtils";
@@ -18,6 +19,8 @@ interface SftpRevision {
   fingerprint: string;
   connectionId: string;
   verifiedHostKey?: string;
+  tempPassword?: string;
+  passwordTimeout?: NodeJS.Timeout;
   controller: AbortController;
   session?: Promise<SftpSession>;
 }
@@ -25,7 +28,6 @@ interface SftpRevision {
 type SftpHostConfig = Omit<SshHost, "name" | "authType"> & { authType: SshHost["authType"] | "auto" };
 
 const revisions = new Map<string, SftpRevision>();
-const tempPasswords = new Map<string, string>();
 let unsubscribeConfig: (() => void) | undefined;
 
 const connectionChanged = () => new Error("SSH connection settings changed. Reconnect the SSH terminal or close and reopen the remote file.");
@@ -37,18 +39,29 @@ function knownHostsFilePath(): string {
 function loadKnownHosts(): Record<string, string> {
   try {
     const raw = fsSync.readFileSync(knownHostsFilePath(), "utf8");
-    const parsed = JSON.parse(raw);
-    return parsed && typeof parsed === "object" ? parsed : {};
-  } catch { /* intentional ignore */ return {}; }
+    const hosts: unknown = JSON.parse(raw);
+    if (!hosts || typeof hosts !== "object" || Array.isArray(hosts) ||
+        Object.values(hosts).some((key) => typeof key !== "string" || !key.length)) {
+      throw new Error("Invalid SFTP known-hosts file");
+    }
+    return Object.assign(Object.create(null), hosts);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return Object.create(null);
+    throw error;
+  }
 }
 
 function saveKnownHosts(hosts: Record<string, string>): void {
+  const destination = knownHostsFilePath();
+  const temp = `${destination}.${randomUUID()}.tmp`;
+  fsSync.mkdirSync(path.dirname(destination), { recursive: true });
   try {
-    fsSync.mkdirSync(path.dirname(knownHostsFilePath()), { recursive: true });
-    fsSync.writeFileSync(knownHostsFilePath(), JSON.stringify(hosts, null, 2), {
-      mode: 0o600,
-    });
-  } catch { /* intentional ignore */ }
+    fsSync.writeFileSync(temp, JSON.stringify(hosts, null, 2), { mode: 0o600, flag: "wx" });
+    fsSync.renameSync(temp, destination);
+  } catch (error) {
+    fsSync.rmSync(temp, { force: true });
+    throw error;
+  }
 }
 
 /**
@@ -99,9 +112,15 @@ function connectionFingerprint(host: SftpHostConfig): string {
   return createHash("sha256").update(JSON.stringify(identity)).digest("hex");
 }
 
+function clearTempPassword(revision: SftpRevision): void {
+  clearTimeout(revision.passwordTimeout);
+  delete revision.passwordTimeout;
+  delete revision.tempPassword;
+}
+
 function invalidateRevision(sshHostId: string, revision: SftpRevision): void {
   revisions.delete(sshHostId);
-  tempPasswords.delete(sshHostId);
+  clearTempPassword(revision);
   revision.controller.abort(connectionChanged());
 }
 
@@ -147,12 +166,13 @@ async function getSftpSession(sshHostId: string, expectedConnectionId?: string) 
   }
   const current = getSftpRevision(sshHostId, hostConfig, expectedConnectionId);
   if (!current.session) {
-    const password = hostConfig.authType === "auto" ? tempPasswords.get(sshHostId) : undefined;
+    const password = current.tempPassword;
+    clearTempPassword(current);
     const credentials: SftpHostConfig = password ? { ...hostConfig, authType: "password", password } : hostConfig;
-    const promise = createSftpSession(credentials, current, () => {
+    // connect() can disconnect synchronously before returning the session promise.
+    let promise: Promise<SftpSession> | null = null;
+    promise = createSftpSession(credentials, current, () => {
       if (current.session === promise) delete current.session;
-    }).finally(() => {
-      if (password && tempPasswords.get(sshHostId) === password) tempPasswords.delete(sshHostId);
     });
     current.session = promise;
   }
@@ -292,15 +312,14 @@ export function initSftpManager() {
   unsubscribeConfig = onConfigChanged(invalidateChangedSessions);
   ipcMain.handle(
     "sftp:set-temp-password",
-    (event, sshHostId: string, password: string) => {
+    (event, sshHostId: string, password: string, connectionId?: string) => {
       if (!isTrustedSender(event)) return;
-      tempPasswords.set(sshHostId, password);
-      // Clear after 60 seconds to prevent credentials from lingering in memory indefinitely
-      setTimeout(() => {
-        if (tempPasswords.get(sshHostId) === password) {
-          tempPasswords.delete(sshHostId);
-        }
-      }, 60000).unref();
+      const host = resolveSftpHost(sshHostId);
+      const revision = getSftpRevision(sshHostId, host, connectionId);
+      clearTempPassword(revision);
+      revision.tempPassword = password;
+      revision.passwordTimeout = setTimeout(() => clearTempPassword(revision), 60000);
+      revision.passwordTimeout.unref();
     },
   );
 
@@ -378,7 +397,7 @@ export function initSftpManager() {
 
           session.sftp.stat(targetPath, (err, stats) => {
             if (err) return reject(err);
-            if (stats.size > 10 * 1024 * 1024) {
+            if (stats.size > MAX_EDITOR_FILE_BYTES) {
               return resolve({
                 __ipcError: true,
                 message: "File exceeds maximum editable size (10 MB)",
@@ -405,7 +424,7 @@ export function initSftpManager() {
     "sftp:write-file",
     async (event, sshHostId: string, filePath: string, content: string, connectionId?: string) => {
       if (!isTrustedSender(event)) return { __ipcError: true, message: "Access denied" };
-      if (typeof content !== "string" || content.length > 10 * 1024 * 1024) {
+      if (typeof content !== "string" || Buffer.byteLength(content, "utf8") > MAX_EDITOR_FILE_BYTES) {
         return { __ipcError: true, message: "Invalid content or exceeds 10 MB limit" };
       }
       try {
@@ -452,5 +471,4 @@ export function cleanupSftpSessions() {
   unsubscribeConfig?.();
   unsubscribeConfig = undefined;
   for (const [id, revision] of revisions) invalidateRevision(id, revision);
-  tempPasswords.clear();
 }

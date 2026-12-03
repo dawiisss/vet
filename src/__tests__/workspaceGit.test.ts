@@ -75,6 +75,30 @@ describe("Workspace files and Git", () => {
     expect(fs.readFileSync(path.join(root, "untracked.txt"), "utf8")).toBe("keep\n");
   });
 
+  test("partially staged files show distinct index and working-tree diffs", async () => {
+    const file = path.join(root, "old.txt");
+    fs.writeFileSync(file, "staged contents\n");
+    await git("add", "old.txt");
+    fs.writeFileSync(file, "working contents\n");
+    const staged = await invoke("get-git-diff", "", file, "staged");
+    const unstaged = await invoke("get-git-diff", root, "old.txt", "unstaged");
+    expect(staged).toContain("-original contents\n+staged contents");
+    expect(staged).not.toContain("working contents");
+    expect(unstaged).toContain("-staged contents\n+working contents");
+    expect(await invoke("get-git-diff", "", file)).toContain("-original contents\n+working contents");
+    fs.writeFileSync(file, "original contents\n");
+    expect(await invoke("get-git-diff", "", file)).toContain("-staged contents\n+original contents");
+  });
+
+  test("local editor writes enforce the read limit in UTF-8 bytes", async () => {
+    const file = path.join(root, "utf8.txt");
+    const exactLimit = "é".repeat(5 * 1024 * 1024);
+    expect(await invoke("write-file", file, exactLimit)).toBe(true);
+    expect(await invoke("read-file", file)).toBe(exactLimit);
+    expect(await invoke("write-file", file, exactLimit + "x")).toMatchObject({ __ipcError: true });
+    expect(fs.statSync(file).size).toBe(10 * 1024 * 1024);
+  });
+
   test("local editor reads and writes the literal file containing a hash", async () => {
     const literalPath = path.join(root, "notes#draft.txt");
     const neighbor = path.join(root, "notes");

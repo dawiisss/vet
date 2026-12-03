@@ -263,4 +263,23 @@ describe("WorkspacePanel Details", () => {
       undefined,
     );
   });
+  it("retries the remote directory on the connection that requested the password", async () => {
+    const WorkspacePanel = require("../renderer/src/features/workspace/components/WorkspacePanel").default;
+    terminalApi.getTerminalInfo.mockResolvedValue({ title: "Remote", cwd: "/", sshHostId: "host", sshConnectionId: "rev" } as TerminalInfo);
+    const remote = {
+      getHomeDir: jest.fn().mockRejectedValueOnce(new Error("Password required")).mockResolvedValue("/remote"),
+      listDir: jest.fn().mockRejectedValueOnce(new Error("Password required"))
+        .mockResolvedValue([{ name: "notes.txt", isDirectory: false, size: 10, ext: ".txt" }]),
+      setTempPassword: jest.fn().mockResolvedValue(undefined),
+    };
+    window.sftpApi = remote as unknown as SftpApi;
+    render(<WorkspacePanel isActive activeTerminalId="ssh-terminal" onViewFile={jest.fn()} />);
+    const prompt = await screen.findByPlaceholderText("Password...");
+    fireEvent.change(prompt, { target: { value: "temporary" } });
+    fireEvent.keyDown(prompt, { key: "Enter" });
+    expect(await screen.findByText("notes.txt")).toBeInTheDocument();
+    expect(remote.setTempPassword).toHaveBeenCalledWith("host", "temporary", "rev");
+    expect(remote.listDir).toHaveBeenLastCalledWith("host", "/remote", "rev");
+  });
+
 });

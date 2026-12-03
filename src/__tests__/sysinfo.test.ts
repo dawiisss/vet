@@ -178,7 +178,7 @@ jest.mock("electron", () => ({
         type: "Browser",
         pid: 12345,
         cpu: { percentCPUUsage: 1.5, idleWakeupsPerSecond: 10 },
-        memory: { workingSetSize: 231735296 },
+        memory: { workingSetSize: 256 * 1024 },
       },
     ]),
   },
@@ -261,7 +261,7 @@ describe("sysinfo", () => {
           }),
           appResources: expect.objectContaining({
             cpu: 1.5,
-            mem: expect.any(Number),
+            mem: 256 * 1024 * 1024,
           }),
           disks: [
             expect.objectContaining({ mount: "/" }),

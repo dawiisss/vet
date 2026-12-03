@@ -49,7 +49,8 @@ describe("GitPanel", () => {
       all: ["main", "feature"],
     });
 
-    render(<GitPanel isActive={true} activeTerminalId="term-1" />);
+    const open = jest.fn();
+    render(<GitPanel isActive={true} activeTerminalId="term-1" onViewFile={open} />);
 
     await waitFor(() => {
       expect(screen.getByText("main")).toBeInTheDocument();
@@ -57,6 +58,12 @@ describe("GitPanel", () => {
       expect(screen.getByText("src/unstaged.ts")).toBeInTheDocument();
       expect(screen.getByText("newfile.txt")).toBeInTheDocument();
     });
+    for (const scope of ["staged", "unstaged"]) {
+      fireEvent.click(screen.getByText(`src/${scope}.ts`));
+      expect(open).toHaveBeenLastCalledWith(`/home/user/projects/src/${scope}.ts`, undefined, { view: "git-diff", diffScope: scope });
+    }
+    fireEvent.click(screen.getByText("newfile.txt"));
+    expect(open).toHaveBeenLastCalledWith("/home/user/projects/newfile.txt", undefined, { view: "text" });
   });
 
   it("triggers gitStage and gitUnstage on user action", async () => {

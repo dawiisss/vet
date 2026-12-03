@@ -1,3 +1,4 @@
+import { defaultShell } from "./defaultShell";
 import { spawn } from "node-pty";
 import { randomUUID } from "node:crypto";
 import * as fs from "fs";
@@ -104,7 +105,7 @@ export function getHistory(id: string): {
   oldestId: number;
 } {
   const config = getConfig();
-  if (config.historyLoggingEnabled === false) {
+  if (config.historyLoggingEnabled === false || !historyDb.isHistoryAvailable()) {
     return {
       data: terminalHistories.get(id) || "",
       oldestTimestamp: Date.now(),
@@ -202,7 +203,7 @@ export function createTerminal(options: {
       terminalSshHosts.set(id, { id: sshHost.id, connectionId });
     } else {
       if (options.sshHostId) throw new Error("SSH Host profile not found");
-      let shell = config.shell || process.env["SHELL"] || "/bin/bash";
+      let shell = config.shell || defaultShell();
       let args: string[] = [];
       let env = { ...process.env } as Record<string, string>;
 
@@ -227,10 +228,8 @@ export function createTerminal(options: {
         console.warn(
           `Blocked attempt to launch invalid shell: ${shell}. Falling back to default shell.`,
         );
-        shell =
-          process.platform === "win32"
-            ? "cmd.exe"
-            : process.env["SHELL"] || "/bin/bash";
+        const fallback = defaultShell();
+        shell = isValidShell(fallback) ? fallback : process.platform === "win32" ? "cmd.exe" : "/bin/bash";
       }
 
       // Handle ~ in resolvedCwd manually
@@ -317,6 +316,12 @@ export function createTerminal(options: {
   }
 
   pty.onData((data: string) => {
+    // Apply the logging preference at arrival, before the UI's delivery debounce.
+    try {
+      historyDb.logOutput(id, data);
+    } catch (e) {
+      console.error("Failed to log terminal output:", e);
+    }
     outputBuffers.set(id, (outputBuffers.get(id) || "") + data);
     if (!outputTimeouts.has(id)) {
       outputTimeouts.set(
@@ -326,11 +331,6 @@ export function createTerminal(options: {
           if (bufferedData) {
             const history = terminalHistories.get(id) || "";
             terminalHistories.set(id, (history + bufferedData).slice(-100000));
-            try {
-              historyDb.logOutput(id, bufferedData);
-            } catch (e) {
-              console.error("Failed to log terminal output:", e);
-            }
 
             const target = forwardTargets.get(id);
             if (target) {
@@ -356,11 +356,6 @@ export function createTerminal(options: {
         const target = forwardTargets.get(id);
         if (target) {
           target("terminal:data", { id, data: bufferedData });
-        }
-        try {
-          historyDb.logOutput(id, bufferedData);
-        } catch (e) {
-          console.error("Failed to log terminal output on exit:", e);
         }
       }
       outputBuffers.delete(id);
@@ -424,11 +419,6 @@ export function destroyTerminal(id: string): void {
         const target = forwardTargets.get(id);
         if (target) {
           target("terminal:data", { id, data: bufferedData });
-        }
-        try {
-          historyDb.logOutput(id, bufferedData);
-        } catch (e) {
-          console.error("Failed to log terminal output on destroy:", e);
         }
       }
       outputBuffers.delete(id);
@@ -565,7 +555,7 @@ export async function getTerminalInfo(
     title: `${folder} : ${finalProcName}`,
     cwd: resolvedCwd,
     sshHostId: effectiveSshHostId,
-    sshConnectionId: sshHost?.connectionId,
+    sshConnectionId: sshHost?.connectionId ?? (effectiveSshHostId ? getSftpConnectionId(effectiveSshHostId) : undefined),
   };
 }
 

@@ -139,6 +139,20 @@ describe("SearchPanel", () => {
 
     window.removeEventListener("vet:open-editor", eventListener);
   });
+  it("follows a directory change between queries in the same terminal", async () => {
+    const info = jest.mocked(window.terminalApi.getTerminalInfo);
+    info.mockResolvedValueOnce({ title: "Shell", cwd: "/first" })
+      .mockResolvedValueOnce({ title: "Shell", cwd: "/second" });
+    workspaceApi.searchFileContents.mockResolvedValue({ status: "success", matches: [] });
+    render(<SearchPanel isActive={true} activeTerminalId="same-shell" />);
+    const input = screen.getByPlaceholderText("Search files...");
+    for (const directory of ["first", "second"]) {
+      fireEvent.change(input, { target: { value: directory } });
+      await waitFor(() => expect(workspaceApi.searchFileContents)
+        .toHaveBeenLastCalledWith(`/${directory}`, directory, expect.anything()));
+    }
+  });
+
   it("keeps newer results when a superseded search finishes last", async () => {
     let finishOld!: (result: WorkspaceSearchResult) => void;
     workspaceApi.searchFileContents.mockReturnValueOnce(new Promise((resolve) => { finishOld = resolve; }));

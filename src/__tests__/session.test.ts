@@ -21,6 +21,7 @@ jest.mock("fs", () => ({
     writeFile: jest.fn(),
     rename: jest.fn(),
     mkdir: jest.fn(),
+    rm: jest.fn().mockResolvedValue(undefined),
   },
   existsSync: jest.fn(() => true),
   mkdirSync: jest.fn(),
@@ -127,6 +128,21 @@ describe("session", () => {
     );
   });
 
+  it.each(["invalid JSON", "[]", "null", "EACCES"])("preserves all profiles on a failed read (%s)", async (failure) => {
+    const { promises } = require("fs");
+    const { ipcMain } = require("electron");
+    initSessionManager(() => true);
+    const save = ipcMain.handle.mock.calls.find(([ch]: [string]) => ch === "session:save-profile")[1];
+    if (failure === "EACCES") promises.readFile.mockRejectedValueOnce(Object.assign(new Error(failure), { code: failure }));
+    else promises.readFile.mockResolvedValueOnce(failure);
+    await expect(save({ sender: {} }, "new", { tabs: [] })).rejects.toThrow();
+    expect(promises.writeFile).not.toHaveBeenCalled();
+    expect(promises.rename).not.toHaveBeenCalled();
+    promises.readFile.mockResolvedValueOnce('{"old":{"tabs":[]}}');
+    await save({ sender: {} }, "new", { tabs: [] });
+    expect(JSON.parse(promises.writeFile.mock.calls[0][1])).toEqual({ old: { tabs: [] }, new: { tabs: [] } });
+  });
+
   describe("getSessionData", () => {
     it("returns null when file does not exist", async () => {
       const fs_ = require("fs");
@@ -138,17 +154,15 @@ describe("session", () => {
     it("returns parsed JSON when file exists", async () => {
       const fs_ = require("fs");
       fs_.promises.readFile.mockResolvedValue(
-        JSON.stringify({ tabs: [{ id: "t1" }] }),
+        JSON.stringify({ tabs: [], activeTabId: null }),
       );
       const result = await getSessionData();
-      expect(result).toEqual({ tabs: [{ id: "t1" }] });
+      expect(result).toEqual({ tabs: [], activeTabId: null });
     });
 
-    it("returns null on JSON parse error", async () => {
-      const fs_ = require("fs");
-      fs_.promises.readFile.mockResolvedValue("not json");
-      const result = await getSessionData();
-      expect(result).toBeNull();
+    it.each(["not json", "null", '{"tabs":[{}]}'])("reports damaged layouts (%s)", async (content) => {
+      require("fs").promises.readFile.mockResolvedValue(content);
+      await expect(getSessionData()).rejects.toThrow();
     });
   });
 });

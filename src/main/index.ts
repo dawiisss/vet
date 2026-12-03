@@ -165,18 +165,9 @@ function createWindow(isTransparent = false): BrowserWindow {
   });
 
   // Security: Enforce strict isolation and pin preload before any guest webview attaches.
-  const allowedBrowserPreload = `file://${join(__dirname, "../preload/browser.js")}`;
+  const browserPreload = join(__dirname, "../preload/browser.js");
   win.webContents.on("will-attach-webview", (event, webPreferences, params) => {
-    if (
-      webPreferences.preload &&
-      webPreferences.preload !== allowedBrowserPreload
-    ) {
-      console.warn(
-        `[security] Stripped unauthorized webview preload: ${webPreferences.preload}`,
-      );
-      delete webPreferences.preload;
-    }
-
+    webPreferences.preload = browserPreload;
     webPreferences.nodeIntegration = false;
     webPreferences.contextIsolation = true;
     webPreferences.sandbox = true;

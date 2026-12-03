@@ -20,26 +20,12 @@ export default function SearchPanel({
   const [loading, setLoading] = useState(false);
   const [results, setResults] = useState<FileContentMatch[]>([]);
   const [collapsedFiles, setCollapsedFiles] = useState<Record<string, boolean>>({});
-  const [workspace, setWorkspace] = useState<{ terminalId: string; cwd: string }>();
   const [searchError, setSearchError] = useState("");
   const [selectedIdx, setSelectedIdx] = useState<number>(-1);
 
   const searchInputRef = useRef<HTMLInputElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
-
-  useEffect(() => {
-    if (!isActive || !activeTerminalId) return;
-    let active = true;
-    window.terminalApi?.getTerminalInfo(activeTerminalId)
-      .then((info) => {
-        if (active) setWorkspace({ terminalId: activeTerminalId, cwd: info?.cwd || "" });
-      })
-      .catch(() => {
-        if (active) setWorkspace({ terminalId: activeTerminalId, cwd: "" });
-      });
-    return () => { active = false; };
-  }, [isActive, activeTerminalId]);
 
   useEffect(() => {
     if (!isActive) return;
@@ -51,7 +37,7 @@ export default function SearchPanel({
     setResults([]);
     setSelectedIdx(-1);
     setSearchError("");
-    if (!isActive || !query.trim() || (activeTerminalId && workspace?.terminalId !== activeTerminalId)) {
+    if (!isActive || !query.trim()) {
       setLoading(false);
       return;
     }
@@ -59,12 +45,18 @@ export default function SearchPanel({
     setLoading(true);
     let active = true;
     let searching = false;
-    const timer = setTimeout(() => {
-      searching = true;
-      const cwd = activeTerminalId ? workspace?.cwd ?? "" : "";
-      void window.workspaceApi.searchFileContents(cwd, query, {
-        caseSensitive, wholeWord, isRegex, filePattern: filePattern || undefined, maxResults: 300,
-      }).then((result) => {
+    const timer = setTimeout(async () => {
+      try {
+        const cwd = activeTerminalId ? (await window.terminalApi.getTerminalInfo(activeTerminalId)).cwd : "";
+        if (!active) return;
+        if (activeTerminalId && !cwd) {
+          setSearchError("Could not determine the terminal directory");
+          return;
+        }
+        searching = true;
+        const result = await window.workspaceApi.searchFileContents(cwd, query, {
+          caseSensitive, wholeWord, isRegex, filePattern: filePattern || undefined, maxResults: 300,
+        });
         if (!active) return;
         if (result.status === "success") {
           setResults(result.matches);
@@ -72,12 +64,12 @@ export default function SearchPanel({
         } else if (result.status === "error") {
           setSearchError(result.message);
         }
-      }).catch(() => {
+      } catch {
         if (active) setSearchError("Could not search the workspace");
-      }).finally(() => {
+      } finally {
         searching = false;
         if (active) setLoading(false);
-      });
+      }
     }, 250);
 
     return () => {
@@ -85,7 +77,7 @@ export default function SearchPanel({
       clearTimeout(timer);
       if (searching) void window.workspaceApi.cancelSearch().catch(() => { /* The window may be closing. */ });
     };
-  }, [isActive, activeTerminalId, workspace, query, filePattern, caseSensitive, wholeWord, isRegex]);
+  }, [isActive, activeTerminalId, query, filePattern, caseSensitive, wholeWord, isRegex]);
 
   const handleOpenMatch = (match: FileContentMatch) => {
     if (onViewFile) {

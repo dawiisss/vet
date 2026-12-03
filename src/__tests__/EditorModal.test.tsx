@@ -135,3 +135,45 @@ test("Ctrl+S saves an emptied file instead of reverting to prior content", async
   });
   expect(window.workspaceApi.writeFile).toHaveBeenCalledWith("/tmp/empty.txt", "");
 });
+
+test("a failed modal read prevents all saves until a retry loads the file", async () => {
+  const read = window.workspaceApi.readFile as jest.Mock;
+  read.mockRejectedValueOnce(new Error("File too large")).mockResolvedValueOnce("");
+  await act(async () => { render(<EditorModal filePath="/tmp/retry" onClose={jest.fn()} />); });
+  expect(screen.getByRole("alert")).toHaveTextContent("File too large");
+  expect(screen.queryByTestId("modal-editor")).toBeNull();
+  expect(screen.getByRole("button", { name: "Save" })).toBeDisabled();
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "s", ctrlKey: true });
+  expect(window.workspaceApi.writeFile).not.toHaveBeenCalled();
+
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Retry" })); });
+  const editor = screen.getByTestId("modal-editor");
+  expect(editor).toHaveValue("");
+  fireEvent.change(editor, { target: { value: "first line" } });
+  await act(async () => { fireEvent.keyDown(editor, { key: "s", ctrlKey: true }); });
+  expect(window.workspaceApi.writeFile).toHaveBeenCalledWith("/tmp/retry", "first line");
+});
+
+test("overlapping keyboard saves write the latest requested revision after the in-flight write", async () => {
+  const finish: Array<() => void> = [];
+  let disk = "";
+  const write = window.workspaceApi.writeFile as jest.Mock;
+  write.mockImplementation((_path: string, text: string) => new Promise<void>((resolve) => {
+    finish.push(() => { disk = text; resolve(); });
+  }));
+  await act(async () => { render(<EditorModal filePath="/tmp/queued" onClose={jest.fn()} />); });
+  const editor = screen.getByTestId("modal-editor");
+  for (const text of ["first", "second", "third"]) {
+    fireEvent.change(editor, { target: { value: text } });
+    await act(async () => { fireEvent.keyDown(editor, { key: "s", ctrlKey: true }); });
+  }
+  expect(write.mock.calls.map(([, content]) => content)).toEqual(["first"]);
+  await act(async () => { finish[0]!(); });
+  expect(write.mock.calls.map(([, content]) => content)).toEqual(["first", "third"]);
+  expect(screen.queryByText("All changes saved")).toBeNull();
+  expect(closeWindow().defaultPrevented).toBe(true);
+  await act(async () => { finish[1]!(); });
+  expect(disk).toBe("third");
+  expect(screen.getByText("All changes saved")).toBeInTheDocument();
+  expect(closeWindow().defaultPrevented).toBe(false);
+});

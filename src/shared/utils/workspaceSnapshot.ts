@@ -5,11 +5,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function validEditorOptions(value: unknown): boolean {
   if (value === undefined) return true;
   if (!isRecord(value)) return false;
-  const { line, column, view, sshConnectionId } = value;
+  const { line, column, view, diffScope, sshConnectionId } = value;
   const validPosition = (position: unknown) =>
     position === undefined || (typeof position === "number" && Number.isSafeInteger(position) && position > 0);
   return validPosition(line) && validPosition(column) &&
     (sshConnectionId === undefined || typeof sshConnectionId === "string") &&
+    (diffScope === undefined || diffScope === "staged" || diffScope === "unstaged") &&
     (view === undefined || view === "text" || view === "git-diff");
 }
 

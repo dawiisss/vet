@@ -65,6 +65,7 @@ jest.mock("../main/historyDb", () => ({
   startSession: jest.fn(),
   closeSession: jest.fn(),
   logOutput: jest.fn(),
+  isHistoryAvailable: jest.fn(() => true),
   getScrollbackChunk: jest.fn(() => []),
 }));
 
@@ -190,6 +191,18 @@ describe("pty", () => {
         "terminal:data",
         expect.objectContaining({ id: terminalId, data: "fwd data" }),
       );
+    });
+
+    it("uses bounded scrollback when logging is enabled and the database is unavailable", () => {
+      require("../main/config").getConfig.mockReturnValue({ historyLoggingEnabled: true });
+      require("../main/historyDb").isHistoryAvailable.mockReturnValueOnce(false);
+      const pty = (spawn as jest.Mock).mock.results.at(-1)!.value;
+      pty.onData.mock.calls[0][0]("x".repeat(150000) + "last line");
+      jest.advanceTimersByTime(15);
+      const history = getHistory(terminalId);
+      expect(history.data).toHaveLength(100000);
+      expect(history.data.endsWith("last line")).toBe(true);
+      expect(require("../main/historyDb").getScrollbackChunk).not.toHaveBeenCalled();
     });
 
     it("caps history buffer at 100KB", () => {
