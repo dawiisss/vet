@@ -5,12 +5,12 @@ import * as os from "os";
 import { execFile } from "child_process";
 import { promisify } from "util";
 import { Worker } from "node:worker_threads";
+import { MAX_EDITOR_FILE_BYTES } from "./editorFile";
 import { sortDirectoryItems } from "../shared/utils/pathUtils";
 import { isTrustedSender } from "./ipc/ipcUtils";
 
 const execFileAsync = promisify(execFile);
 
-const MAX_FILE_WRITE_BYTES = 10 * 1024 * 1024;
 const MAX_PATH_LENGTH = 4096;
 
 class WorkspaceSearchError extends Error {
@@ -583,7 +583,7 @@ class WorkspaceService {
       logSensitivePathAccess(targetPath);
 
       const stat = await fs.stat(targetPath);
-      if (stat.size > MAX_FILE_WRITE_BYTES) {
+      if (stat.size > MAX_EDITOR_FILE_BYTES) {
         return { __ipcError: true, message: "File exceeds maximum editable size (10 MB)" };
       }
 
@@ -907,17 +907,32 @@ class WorkspaceService {
     }
   }
 
-  async getGitDiff(cwd: string, filePath: string): Promise<string> {
+  async getGitDiff(cwd: string, filePath: string, scope?: GitDiffScope): Promise<string> {
     try {
-      const targetDir = path.resolve(expandHome(cwd));
-      const relPath = path.isAbsolute(filePath) ? path.relative(targetDir, filePath) : filePath;
+      const baseDir = path.resolve(expandHome(cwd));
+      const file = path.resolve(baseDir, expandHome(filePath));
+      let targetDir = cwd ? baseDir : path.dirname(file);
+      // A deleted file's parent directory can also be gone.
+      while (!cwd) {
+        try {
+          await fs.access(targetDir);
+          break;
+        } catch (error) {
+          const parent = path.dirname(targetDir);
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === targetDir) throw error;
+          targetDir = parent;
+        }
+      }
+      const relPath = path.relative(targetDir, file);
+      const diff = async (revision: string[]) => (await execFileAsync("git",
+        ["--literal-pathspecs", "diff", ...revision, "--", relPath], { cwd: targetDir })).stdout;
+      if (scope === "staged") return await diff(["--cached"]);
+      if (scope === "unstaged") return await diff([]);
       try {
-        const { stdout } = await execFileAsync("git", ["--literal-pathspecs", "diff", "HEAD", "--", relPath], { cwd: targetDir });
-        if (stdout.trim()) return stdout;
-      } catch { /* intentional ignore */ }
-
-      const { stdout: diffUntracked } = await execFileAsync("git", ["--literal-pathspecs", "diff", "--", relPath], { cwd: targetDir });
-      return diffUntracked;
+        const combined = await diff(["HEAD"]);
+        if (combined.trim()) return combined;
+      } catch { /* A repository without a first commit has no HEAD. */ }
+      return await diff([]);
     } catch {
       return "";
     }
@@ -1073,7 +1088,7 @@ printf "\\033]999;edit;%s\\007" "$FILE_PATH"
       console.warn("[security] Blocked workspace:write-file from untrusted sender");
       return { __ipcError: true, message: "Access denied" };
     }
-    if (!nonEmptyPathInput(filePath) || typeof content !== "string" || content.length > MAX_FILE_WRITE_BYTES) {
+    if (!nonEmptyPathInput(filePath) || typeof content !== "string" || Buffer.byteLength(content, "utf8") > MAX_EDITOR_FILE_BYTES) {
       return { __ipcError: true, message: "Invalid path or content too large" };
     }
     const resolvedWritePath = path.resolve(expandHome(filePath));
@@ -1202,7 +1217,7 @@ printf "\\033]999;edit;%s\\007" "$FILE_PATH"
     return workspaceService.getGitLog(cwd, limit);
   });
 
-  ipcMain.handle("workspace:get-git-diff", async (event, cwd: string, filePath: string) => {
+  ipcMain.handle("workspace:get-git-diff", async (event, cwd: string, filePath: string, scope?: GitDiffScope) => {
     if (!isTrustedSender(event)) {
       console.warn("[security] Blocked workspace:get-git-diff from untrusted sender");
       return "";
@@ -1210,6 +1225,6 @@ printf "\\033]999;edit;%s\\007" "$FILE_PATH"
     if (!validPathInput(cwd) || !nonEmptyPathInput(filePath)) {
       return "";
     }
-    return workspaceService.getGitDiff(cwd, filePath);
+    return workspaceService.getGitDiff(cwd, filePath, scope);
   });
 }

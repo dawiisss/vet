@@ -170,6 +170,21 @@ body,
   animation: slide-down 0.2s ease-out;
 }
 
+.session-recovery, .session-recovery-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.session-recovery-actions button {
+  color: var(--app-fg);
+  background: var(--app-bg-surface);
+  border: 1px solid var(--app-border);
+  border-radius: 4px;
+  padding: 4px 8px;
+  cursor: pointer;
+}
+
 .app-warning-banner-message {
   display: flex;
   align-items: center;

@@ -401,7 +401,7 @@ function scheduleNext(mainWindow: BrowserWindow) {
       let totalMem = 0;
       const electronMetrics = app.getAppMetrics();
       for (const proc of electronMetrics) {
-        totalMem += proc.memory?.workingSetSize || 0;
+        totalMem += (proc.memory?.workingSetSize || 0) * 1024;
       }
       if (process.platform === "linux") {
         for (const pid of getPtyPids()) {

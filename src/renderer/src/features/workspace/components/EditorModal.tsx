@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useState, useRef } from "react";
+import { queueModalWrite, pendingModalWrite } from "../modalFileWrites";
+import { EditorReadError } from "./EditorReadError";
 import { ModalOverlay } from "@/shared/components/ModalOverlay";
 import CodeMirror from "@uiw/react-codemirror";
 import { languages } from "@codemirror/language-data";
@@ -24,7 +26,13 @@ interface EditorModalProps {
   onClose: () => void;
 }
 
-export const EditorModal: React.FC<EditorModalProps> = ({
+export const EditorModal: React.FC<EditorModalProps> = (props) => {
+  const fileKey = JSON.stringify([props.filePath, props.sshHostId ?? null, props.editorOptions?.sshConnectionId]);
+  return <FileEditor key={fileKey} fileKey={fileKey} {...props} />;
+};
+
+const FileEditor: React.FC<EditorModalProps & { fileKey: string }> = ({
+  fileKey,
   filePath: rawFilePath,
   editorOptions,
   sshHostId,
@@ -34,10 +42,14 @@ export const EditorModal: React.FC<EditorModalProps> = ({
   const targetLine = editorOptions?.line;
   const targetColumn = editorOptions?.column;
   const sshConnectionId = editorOptions?.sshConnectionId;
+  const diffScope = editorOptions?.diffScope;
   const isGitDiffInitial = editorOptions?.view === "git-diff";
 
   const [content, setContent] = useState<string>("");
-  const [loading, setLoading] = useState<boolean>(true);
+  const [loadState, setLoadState] = useState<"loading" | "ready" | "error">("loading");
+  const [readError, setReadError] = useState("");
+  const [readAttempt, setReadAttempt] = useState(0);
+  const lastSaveRequest = useRef(0);
   const [saving, setSaving] = useState<boolean>(false);
   const [isDirty, setIsDirty] = useState<boolean>(false);
   const [isDiffMode, setIsDiffMode] = useState<boolean>(isGitDiffInitial);
@@ -62,7 +74,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
   // 1. Fetch file content and dynamic language pack
   useEffect(() => {
     let active = true;
-    setLoading(true);
+    setLoadState("loading");
     setStatusMsg(null);
     setDocumentDirty(false);
     contentRef.current = "";
@@ -88,37 +100,32 @@ export const EditorModal: React.FC<EditorModalProps> = ({
       }
     }
 
-    const readPromise = sshHostId
-      ? window.sftpApi.readFile(sshHostId, filePath, sshConnectionId)
-      : window.workspaceApi.readFile(filePath);
-
-    readPromise
-      .then((data) => {
-        if (active) {
-          if (typeof data === "string" && data.startsWith("Error: Failed to read file.")) {
-            setStatusMsg({ text: data, type: "error" });
-            setContent("");
-          } else {
-            const value = typeof data === "string" ? data : data.content;
-            connectionIdRef.current = typeof data === "string" ? undefined : data.connectionId;
-            contentRef.current = value;
-            setContent(value);
-          }
-          setLoading(false);
-        }
-      })
-      .catch((err) => {
-        if (active) {
-          setStatusMsg({ text: `Failed to read file: ${err.message || err}`, type: "error" });
-          setContent("");
-          setLoading(false);
-        }
-      });
+    const read = async () => {
+      const pending = pendingModalWrite(fileKey);
+      if (pending) await pending.catch(() => { /* Read the actual file after a failed save. */ });
+      if (!active) return;
+      try {
+        const data = sshHostId
+          ? await window.sftpApi.readFile(sshHostId, filePath, sshConnectionId)
+          : await window.workspaceApi.readFile(filePath);
+        if (!active) return;
+        const value = typeof data === "string" ? data : data.content;
+        connectionIdRef.current = typeof data === "string" ? undefined : data.connectionId;
+        contentRef.current = value;
+        setContent(value);
+        setLoadState("ready");
+      } catch (error) {
+        if (!active) return;
+        setReadError(`Failed to read file: ${error instanceof Error ? error.message : String(error)}`);
+        setLoadState("error");
+      }
+    };
+    void read();
 
     return () => {
       active = false;
     };
-  }, [filePath, sshHostId, sshConnectionId, setDocumentDirty]);
+  }, [fileKey, filePath, sshHostId, sshConnectionId, setDocumentDirty, readAttempt]);
 
   const jumpToLine = (lineNum: number, column = 1) => {
     const view = editorRef.current;
@@ -139,10 +146,10 @@ export const EditorModal: React.FC<EditorModalProps> = ({
 
   // Scroll to target line when file finishes loading or line changes
   useEffect(() => {
-    if (!loading && targetLine) {
+    if (loadState === "ready" && targetLine) {
       jumpToLine(targetLine, targetColumn);
     }
-  }, [loading, targetLine, targetColumn, filePath]);
+  }, [loadState, targetLine, targetColumn, filePath]);
 
   useEffect(() => setIsDiffMode(isGitDiffInitial), [editorOptions, isGitDiffInitial]);
 
@@ -150,11 +157,9 @@ export const EditorModal: React.FC<EditorModalProps> = ({
   useEffect(() => {
     if (!isDiffMode || !filePath || sshHostId) return;
     let active = true;
-    const parts = filePath.split("/");
-    parts.pop();
-    const dir = parts.join("/") || "/";
+    setDiffContent("");
     window.workspaceApi
-      .getGitDiff(dir, filePath)
+      .getGitDiff("", filePath, diffScope)
       .then((diff) => {
         if (active) setDiffContent(diff || "No git changes detected.");
       })
@@ -164,7 +169,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
     return () => {
       active = false;
     };
-  }, [isDiffMode, filePath, sshHostId]);
+  }, [isDiffMode, filePath, sshHostId, diffScope]);
 
   // Restore focus on close
   useEffect(() => {
@@ -177,26 +182,29 @@ export const EditorModal: React.FC<EditorModalProps> = ({
   }, []);
 
   const handleSave = async (currentVal?: string) => {
-    const valToSave = currentVal !== undefined ? currentVal : content;
+    if (loadState !== "ready" || !dirtyRef.current) return;
+    const valToSave = currentVal ?? contentRef.current;
+    const connectionId = connectionIdRef.current;
+    const request = ++lastSaveRequest.current;
     setSaving(true);
     setStatusMsg({ text: "Saving...", type: "info" });
 
     try {
-      if (sshHostId) {
-        await window.sftpApi.writeFile(sshHostId, filePath, valToSave, connectionIdRef.current);
-      } else {
-        await window.workspaceApi.writeFile(filePath, valToSave);
-      }
+      await queueModalWrite(fileKey, () => sshHostId
+        ? window.sftpApi.writeFile(sshHostId, filePath, valToSave, connectionId)
+        : window.workspaceApi.writeFile(filePath, valToSave));
+      if (request !== lastSaveRequest.current) return;
       const hasNewerEdits = contentRef.current !== valToSave;
       setDocumentDirty(hasNewerEdits);
       setStatusMsg(hasNewerEdits
         ? { text: "Saved. Newer changes are unsaved.", type: "info" }
         : { text: "All changes saved", type: "success" });
     } catch (err: any) {
+      if (request !== lastSaveRequest.current) return;
       console.error("Save failed:", err);
       setStatusMsg({ text: `Save failed: ${err.message || err}`, type: "error" });
     } finally {
-      setSaving(false);
+      if (request === lastSaveRequest.current) setSaving(false);
     }
   };
 
@@ -323,7 +331,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
 
             <button
               onClick={() => handleSave()}
-              disabled={loading || saving || !isDirty}
+              disabled={loadState !== "ready" || saving || !isDirty}
               style={{
                 padding: "6px 12px",
                 borderRadius: 4,
@@ -363,7 +371,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
 
         {/* Editor Body */}
         <div style={{ flex: 1, overflow: "hidden", position: "relative", display: "flex" }}>
-          {loading ? (
+          {loadState === "loading" && !isDiffMode ? (
             <div
               style={{
                 display: "flex",
@@ -461,6 +469,8 @@ export const EditorModal: React.FC<EditorModalProps> = ({
                 </div>
               )}
             </div>
+          ) : loadState === "error" ? (
+            <EditorReadError message={readError} onRetry={() => setReadAttempt((n) => n + 1)} />
           ) : (
             <CodeMirror
               value={content}
@@ -468,6 +478,7 @@ export const EditorModal: React.FC<EditorModalProps> = ({
               theme="dark"
               extensions={[...langExtensions, tabCompletionExtension]}
               onChange={(value) => {
+                if (loadState !== "ready") return;
                 contentRef.current = value;
                 setContent(value);
                 setDocumentDirty(true);

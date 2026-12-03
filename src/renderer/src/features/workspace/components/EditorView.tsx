@@ -1,3 +1,4 @@
+import { EditorReadError } from "./EditorReadError";
 import React, { useEffect, useState, useRef } from "react";
 import CodeMirror from "@uiw/react-codemirror";
 import { languages } from "@codemirror/language-data";
@@ -46,11 +47,14 @@ export const EditorView: React.FC<EditorViewProps> = ({
   const targetLine = editorOptions?.line;
   const targetColumn = editorOptions?.column;
   const sshConnectionId = editorOptions?.sshConnectionId;
+  const diffScope = editorOptions?.diffScope;
   const isGitDiffInitial = editorOptions?.view === "git-diff";
 
   const cachedDocument = useEditorDocument(_editorId, filePath, sshHostId);
   const content = cachedDocument?.content || "";
-  const [loading, setLoading] = useState(!cachedDocument);
+  const [readError, setReadError] = useState("");
+  const [readAttempt, setReadAttempt] = useState(0);
+  const loadState = cachedDocument ? "ready" : readError ? "error" : "loading";
   const saving = cachedDocument?.isSaving || false;
   const isDirty = cachedDocument?.isDirty || false;
   const [isDiffMode, setIsDiffMode] = useState(isGitDiffInitial);
@@ -109,12 +113,9 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   // A layout remount reuses both the buffer and any outstanding save.
   useEffect(() => {
-    if (!filePath || getEditorDocument(_editorId, filePath, sshHostId)) {
-      setLoading(false);
-      return;
-    }
+    if (getEditorDocument(_editorId, filePath, sshHostId)) return;
     let active = true;
-    setLoading(true);
+    setReadError("");
     setStatusMsg(null);
     const readPromise = sshHostId
       ? window.sftpApi.readFile(sshHostId, filePath, sshConnectionId)
@@ -124,29 +125,23 @@ export const EditorView: React.FC<EditorViewProps> = ({
       .then((data) => {
         if (active) {
           const content = typeof data === "string" ? data : data.content;
-          if (typeof data === "string" && data.startsWith("Error: Failed to read file.")) {
-            setStatusMsg({ text: data, type: "error" });
-          } else {
-            setEditorDocument(_editorId, filePath, sshHostId, {
-              content,
-              connectionId: typeof data === "string" ? undefined : data.connectionId,
-              isDirty: false,
-            });
-          }
-          setLoading(false);
+          setEditorDocument(_editorId, filePath, sshHostId, {
+            content,
+            connectionId: typeof data === "string" ? undefined : data.connectionId,
+            isDirty: false,
+          });
         }
       })
       .catch((err) => {
         if (active) {
-          setStatusMsg({ text: `Failed to read file: ${err.message || err}`, type: "error" });
-          setLoading(false);
+          setReadError(`Failed to read file: ${err.message || err}`);
         }
       });
 
     return () => {
       active = false;
     };
-  }, [filePath, sshHostId, sshConnectionId, _editorId]);
+  }, [filePath, sshHostId, sshConnectionId, _editorId, readAttempt]);
 
   const jumpToLine = (lineNum: number, column = 1) => {
     const view = editorRef.current;
@@ -167,10 +162,10 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   // Scroll to target line when file finishes loading or line changes
   useEffect(() => {
-    if (!loading && targetLine) {
+    if (loadState === "ready" && targetLine) {
       jumpToLine(targetLine, targetColumn);
     }
-  }, [loading, targetLine, targetColumn, filePath]);
+  }, [loadState, targetLine, targetColumn, filePath]);
 
   useEffect(() => setIsDiffMode(isGitDiffInitial), [editorOptions, isGitDiffInitial]);
 
@@ -178,11 +173,9 @@ export const EditorView: React.FC<EditorViewProps> = ({
   useEffect(() => {
     if (!isDiffMode || !filePath || sshHostId) return;
     let active = true;
-    const parts = filePath.split("/");
-    parts.pop();
-    const dir = parts.join("/") || "/";
+    setDiffContent("");
     window.workspaceApi
-      .getGitDiff(dir, filePath)
+      .getGitDiff("", filePath, diffScope)
       .then((diff) => {
         if (active) setDiffContent(diff || "No git changes detected.");
       })
@@ -192,7 +185,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
     return () => {
       active = false;
     };
-  }, [isDiffMode, filePath, sshHostId]);
+  }, [isDiffMode, filePath, sshHostId, diffScope]);
 
   // Set active pane when focused
   useEffect(() => {
@@ -229,7 +222,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
   const handleSave = async (currentVal?: string) => {
     const valToSave = currentVal !== undefined ? currentVal : content;
-    if (cachedDocument?.isTransferring) return;
+    if (!cachedDocument || cachedDocument.isTransferring) return;
     if (valToSave !== content) {
       setEditorDocument(_editorId, filePath, sshHostId, { content: valToSave, isDirty: true });
     }
@@ -415,7 +408,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
           <button
             onClick={() => handleSave()}
-            disabled={loading || saving || cachedDocument?.isTransferring || !isDirty}
+            disabled={loadState !== "ready" || saving || cachedDocument?.isTransferring || !isDirty}
             style={{
               padding: "3px 8px",
               borderRadius: 4,
@@ -485,7 +478,7 @@ export const EditorView: React.FC<EditorViewProps> = ({
 
       {/* Editor Workspace */}
       <div style={{ flex: 1, overflow: "hidden", position: "relative", display: "flex" }}>
-        {loading ? (
+        {loadState === "loading" && !isDiffMode ? (
           <div
             style={{
               display: "flex",
@@ -584,6 +577,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
               </div>
             )}
           </div>
+        ) : loadState === "error" ? (
+          <EditorReadError message={readError} onRetry={() => setReadAttempt((n) => n + 1)} />
         ) : (
           <CodeMirror
             value={content}
@@ -592,7 +587,8 @@ export const EditorView: React.FC<EditorViewProps> = ({
             editable={!cachedDocument?.isTransferring}
             extensions={[...langExtensions, tabCompletionExtension, updateListener.current]}
             onChange={(value) => {
-              if (getEditorDocument(_editorId, filePath, sshHostId)?.isTransferring) return;
+              const document = getEditorDocument(_editorId, filePath, sshHostId);
+              if (!document || document.isTransferring) return;
               setEditorDocument(_editorId, filePath, sshHostId, {
                 content: value,
                 isDirty: true,

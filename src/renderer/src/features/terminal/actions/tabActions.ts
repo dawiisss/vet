@@ -1,6 +1,6 @@
 import type { SplitNode } from "../splitTree";
 import { isWorkspaceSnapshot } from "../../../../../shared/utils/workspaceSnapshot";
-import type { TabState, TabStore, TabStoreGet, TabStoreSet } from "../useTabStore";
+import type { TabState, TabStoreGet, TabStoreSet } from "../useTabStore";
 import {
   leafNode,
   leafPaths,
@@ -10,13 +10,15 @@ import {
   collectLeafIds,
 } from "../splitTree";
 import { destroyTerminalCache } from "../hooks/useTerminal";
-import { useConfigStore } from "@/features/settings/useConfigStore";
 import { useUIStore } from "@/shared/stores/useUIStore";
 import { hydrateEditorDocuments, prepareEditorTransfer, forgetEditorDocuments } from "../../workspace/editorDocumentStore";
 import { isTabLocked, isWorkspaceLocked, confirmDiscardDocuments, lockWorkspaceReplacement, lockTabTransfer } from "../tabLifecycle";
 
-async function receiveTabTransfer(transferId: string, install: (transfer: TabTransferState) => void): Promise<void> {
-  const release = lockTabTransfer(`incoming:${transferId}`);
+async function receiveTabTransfer(
+  transferId: string,
+  install: (transfer: TabTransferState) => void,
+  release = lockTabTransfer(`incoming:${transferId}`),
+): Promise<void> {
   if (!release) throw new Error("Another workspace operation is in progress");
   try {
     const api = window.terminalApi;
@@ -31,67 +33,9 @@ async function receiveTabTransfer(transferId: string, install: (transfer: TabTra
   }
 }
 
-export function setActiveTabIdAction(set: TabStoreSet, get: TabStoreGet, id: string | null) {
-  if (!id) {
-    set({ activeTabId: null });
-    return;
-  }
-  set((state) => {
-    let config: Config | undefined;
-    try {
-      config = useConfigStore.getState().config;
-    } catch (e) {
-      console.warn("Failed to get config from useConfigStore:", e);
-    }
-    const maxActive = config?.maxActiveTerminals ?? 4;
-    const order = state.tabActivationOrder.filter((t) => t !== id);
-    order.unshift(id);
-
-    let hibernated = state.hibernatedTabIds.filter((t) => t !== id);
-
-    if (maxActive > 0) {
-      const nonHibernatedCount = state.tabs.length - hibernated.length;
-      let excess = nonHibernatedCount - maxActive;
-      let i = order.length - 1;
-      while (excess > 0 && i >= 0) {
-        const candidateId = order[i]!;
-        if (candidateId !== id && !hibernated.includes(candidateId)) {
-          const tab = state.tabs.find((t) => t.id === candidateId);
-          const terminalIds = tab ? collectTerminalIds(tab.root) : [];
-          if (terminalIds.length > 0) {
-            terminalIds.forEach((termId) => {
-              destroyTerminalCache(termId);
-            });
-            hibernated = [...hibernated, candidateId];
-            excess--;
-          }
-        }
-        i--;
-      }
-    }
-
-    return {
-      activeTabId: id,
-      tabActivationOrder: order,
-      hibernatedTabIds: hibernated,
-    };
-  });
-
-  const activeTab = get().tabs.find((t) => t.id === id);
-  if (activeTab) {
-    const termIds = collectTerminalIds(activeTab.root);
-    try {
-      const api = window.terminalApi;
-      if (api) api.setForeground(termIds);
-    } catch (e) {
-      console.error("Failed to set foreground terminals:", e);
-    }
-  }
-}
-
-export function initializeTabsAction(
-  set: (state: Partial<TabStore>) => void,
-  get: () => TabStore,
+export async function initializeTabsAction(
+  set: TabStoreSet,
+  get: TabStoreGet,
   initializedRef: { current: boolean },
 ) {
   if (initializedRef.current) return;
@@ -104,14 +48,14 @@ export function initializeTabsAction(
     const rawIds = terminals ? terminals.split(",").filter(Boolean) : [];
     const transferId = params.get("transfer");
     if (transferId) {
+      const release = lockWorkspaceReplacement();
       set({ isDetached: true, detachedTabId: detached, detachedTerminalIds: rawIds });
-      void receiveTabTransfer(transferId, (transfer) => {
+      await receiveTabTransfer(transferId, (transfer) => {
         set({
           tabs: [{ id: detached, label: transfer.label, root: transfer.root, focusedPath: transfer.focusedPath }],
           activeTabId: detached,
-          tabActivationOrder: [detached],
         });
-      }).catch((error) => {
+      }, release).catch((error) => {
         useUIStore.getState().setError(`Failed to receive tab: ${error.message || error}`);
       });
       return;
@@ -139,7 +83,6 @@ export function initializeTabsAction(
         },
       ],
       activeTabId: detached,
-      tabActivationOrder: [detached],
     });
     return;
   }
@@ -151,15 +94,17 @@ export function initializeTabsAction(
   }
 
   const releaseWorkspace = lockWorkspaceReplacement();
-  void (async () => {
+  if (!releaseWorkspace) return;
+  try {
     try {
       const saved: unknown = await api.getSession();
-      if (isWorkspaceSnapshot(saved) && saved.tabs.length > 0) {
+      if (saved !== null) {
+        if (!isWorkspaceSnapshot(saved)) throw new Error("Invalid saved workspace layout");
         set({ ...await restoreWorkspace(api, saved), tabsReady: true });
         return;
       }
     } catch (error) {
-      console.warn("Failed to restore previous workspace:", error);
+      set({ sessionRecoveryError: error instanceof Error ? error.message : String(error) });
     }
 
     try {
@@ -176,13 +121,15 @@ export function initializeTabsAction(
       set({
         tabs: [get().newTabState(tabId, id, label)],
         activeTabId: tabId,
-        tabActivationOrder: [tabId],
         tabsReady: true,
       });
     } catch (error) {
+      set({ tabsReady: true });
       useUIStore.getState().addToast(`Failed to create terminal: ${error instanceof Error ? error.message : String(error)}`, "error");
     }
-  })().finally(() => releaseWorkspace?.());
+  } finally {
+    releaseWorkspace();
+  }
 }
 
 async function restoreEditor(node: SplitNode, newEditorIds: boolean): Promise<SplitNode> {
@@ -257,7 +204,8 @@ async function restoreWorkspace(api: TerminalApi, snapshot: WorkspaceSnapshot, n
   let nextTabId = 1;
   let tabCounter = 1;
   for (const tab of tabs) {
-    nextTabId = Math.max(nextTabId, Number(/^tab-(\d+)$/.exec(tab.id)?.[1] ?? 0) + 1);
+    const next = Number(/^tab-(\d+)$/.exec(tab.id)?.[1] ?? 0) + 1;
+    if (Number.isSafeInteger(next)) nextTabId = Math.max(nextTabId, next);
     tabCounter = Math.max(tabCounter, Number(/^shell (\d+)$/.exec(tab.label)?.[1] ?? 0) + 1);
   }
   return { tabs, activeTabId, tabActivationOrder: tabs.map((tab) => tab.id), hibernatedTabIds: [], nextTabId, tabCounter };
@@ -271,25 +219,45 @@ async function destroyWorkspaceTerminals(api: TerminalApi, ids: string[]): Promi
 }
 
 export async function loadProfileStateAction(
-  set: (state: Partial<TabStore>) => void,
-  get: () => TabStore,
+  set: TabStoreSet,
+  get: TabStoreGet,
   profileState: unknown,
+): Promise<boolean> {
+  return replaceWorkspace(set, get, { profile: profileState });
+}
+
+export async function retrySessionRestoreAction(set: TabStoreSet, get: TabStoreGet): Promise<void> {
+  if (get().sessionRecoveryError === null || !get().tabsReady) return;
+  try {
+    await replaceWorkspace(set, get, { savedSession: true });
+  } catch (error) {
+    set({ sessionRecoveryError: error instanceof Error ? error.message : String(error) });
+  }
+}
+
+async function replaceWorkspace(
+  set: TabStoreSet,
+  get: TabStoreGet,
+  source: { profile: unknown } | { savedSession: true },
 ): Promise<boolean> {
   const api = window.terminalApi;
   if (!api) return false;
-  if (!isWorkspaceSnapshot(profileState) || profileState.tabs.length === 0) {
-    throw new Error("Saved workspace layout is invalid or empty");
-  }
   const releaseWorkspace = lockWorkspaceReplacement();
   if (!releaseWorkspace) return false;
   let releaseDocuments: (() => void) | undefined;
   const roots = get().tabs.map((tab) => tab.root);
   try {
+    const recovering = "savedSession" in source;
+    const snapshot: unknown = recovering ? await api.getSession() : source.profile;
+    if (recovering && snapshot === null) throw new Error("No saved workspace was found");
+    if (!isWorkspaceSnapshot(snapshot) || (!recovering && snapshot.tabs.length === 0)) {
+      throw new Error("Saved workspace layout is invalid or empty");
+    }
     if (!confirmDiscardDocuments(roots)) return false;
     const prepared = await prepareEditorTransfer({ children: roots });
     releaseDocuments = prepared.release;
-    const next = await restoreWorkspace(api, profileState, true);
-    set(next);
+    const next = await restoreWorkspace(api, snapshot, true);
+    set(recovering ? { ...next, sessionRecoveryError: null, tabsReady: true } : next);
     roots.forEach(forgetEditorDocuments);
     await destroyWorkspaceTerminals(api, roots.flatMap(collectTerminalIds));
     return true;
@@ -310,7 +278,6 @@ export function onReattachTabAction(set: TabStoreSet, get: TabStoreGet) {
       set((state) => ({
         tabs: [...state.tabs, { id: tabId, label: transfer.label, root: transfer.root, focusedPath: transfer.focusedPath }],
         activeTabId: tabId,
-        tabActivationOrder: [tabId, ...state.tabActivationOrder],
       }));
     }).catch((error: unknown) => {
       const message = error instanceof Error ? error.message : String(error);
@@ -409,7 +376,6 @@ export async function newTabAction(
     set((state) => ({
       tabs: [...state.tabs, get().newTabState(tabId, id, label)],
       activeTabId: tabId,
-      tabActivationOrder: [tabId, ...state.tabActivationOrder],
     }));
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
@@ -429,7 +395,6 @@ export function newBrowserTabAction(set: TabStoreSet, get: TabStoreGet, url?: st
     return {
       tabs: [...state.tabs, browserTab],
       activeTabId: tabId,
-      tabActivationOrder: [tabId, ...state.tabActivationOrder],
     };
   });
 }
@@ -459,11 +424,7 @@ export function closeTabAction(set: TabStoreSet, get: TabStoreGet, tabId: string
   set({
     tabs: next,
     activeTabId: newActiveTabId,
-    tabActivationOrder: get().tabActivationOrder.filter((t) => t !== tabId),
-    hibernatedTabIds: get().hibernatedTabIds.filter((t) => t !== tabId),
   });
-  // Automatic selection must wake the next tab just like clicking its tab.
-  if (newActiveTabId !== activeTabId) get().setActiveTabId(newActiveTabId);
 }
 
 export function renameTabAction(set: TabStoreSet, _get: TabStoreGet, tabId: string, newLabel: string) {
@@ -528,7 +489,6 @@ export async function handleRunScriptAction(set: TabStoreSet, get: TabStoreGet, 
       set((state) => ({
         tabs: [...state.tabs, newTabState(tabId, id, "Script")],
         activeTabId: tabId,
-        tabActivationOrder: [tabId, ...state.tabActivationOrder],
       }));
     }
     setTimeout(() => {

@@ -130,15 +130,15 @@ Download distribution-specific binaries from the GitHub releases page:
 
 * **Debian / Ubuntu (`.deb`)**:
   ```bash
-  sudo apt install ./dist/vet_1.5.4_amd64.deb
+  sudo apt install ./dist/vet_1.5.5_amd64.deb
   ```
 * **RedHat / Fedora (`.rpm`)**:
   ```bash
-  sudo dnf install ./dist/vet-1.5.4.x86_64.rpm
+  sudo dnf install ./dist/vet-1.5.5.x86_64.rpm
   ```
 * **Arch Linux (`.pacman`)**:
   ```bash
-  sudo pacman -U ./dist/vet-1.5.4.pacman
+  sudo pacman -U ./dist/vet-1.5.5.pacman
   ```
 * **Arch Linux via AUR (`vet-bin`)**:
   ```bash
@@ -148,8 +148,8 @@ Download distribution-specific binaries from the GitHub releases page:
   ```
 * **Portable AppImage (`.AppImage`)**:
   ```bash
-  chmod +x dist/Vet-1.5.4.AppImage
-  ./dist/Vet-1.5.4.AppImage
+  chmod +x dist/Vet-1.5.5.AppImage
+  ./dist/Vet-1.5.5.AppImage
   ```
 
 Running `install.sh` again checks the installed package type and updates it in

@@ -248,12 +248,6 @@ export async function unsplitTabAction(set: TabStoreSet, get: TabStoreGet) {
     next.splice(tabIdx + 1, 0, ...extractedTabs);
     return {
       tabs: next,
-      // Register extracted tabs in the activation order so hibernation/LRU
-      // accounting sees them, matching every other tab-creation path.
-      tabActivationOrder: [
-        ...extractedTabs.map((t) => t.id),
-        ...state.tabActivationOrder.filter((id) => id !== activeTabId),
-      ],
     };
   });
 }
@@ -304,12 +298,7 @@ export function closeSplitAction(
     set({
       tabs: next,
       activeTabId: newActiveTabId,
-      tabActivationOrder: get().tabActivationOrder.filter(
-        (t) => t !== tabId,
-      ),
-      hibernatedTabIds: get().hibernatedTabIds.filter((t) => t !== tabId),
     });
-    if (newActiveTabId !== activeTabId) get().setActiveTabId(newActiveTabId);
     return;
   }
 
@@ -403,10 +392,6 @@ export async function extractToTabAction(
   set({
     tabs: updated,
     activeTabId: extractedTabId,
-    tabActivationOrder: [
-      extractedTabId,
-      ...get().tabActivationOrder.filter((t) => t !== extractedTabId),
-    ],
   });
 }
 
@@ -513,8 +498,7 @@ export function mergeTabAsSplitAction(
           const node = getNode(result.root, targetPath);
           result.root = setNode(result.root, targetPath, {
             ...node,
-            filePath: fn.filePath,
-            sshHostId: fn.sshHostId,
+            ...fn,
           });
         }
       } else if (fn.browserId) {
@@ -540,10 +524,6 @@ export function mergeTabAsSplitAction(
   });
   set({
     tabs: updated.filter((t) => t.id !== fromTabId),
-    tabActivationOrder: get().tabActivationOrder.filter(
-      (t) => t !== fromTabId,
-    ),
-    hibernatedTabIds: get().hibernatedTabIds.filter((t) => t !== fromTabId),
   });
 }
 
@@ -660,10 +640,6 @@ export function openEditorInNewTabAction(
     return {
       tabs: [...state.tabs, editorTab],
       activeTabId: tabId,
-      tabActivationOrder: [
-        tabId,
-        ...state.tabActivationOrder.filter((t) => t !== tabId),
-      ],
     };
   });
 }

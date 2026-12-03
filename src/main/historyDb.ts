@@ -16,6 +16,10 @@ let insertSearchStmt: Statement | null = null;
 let updateSessionCloseStmt: Statement | null = null;
 let insertSessionStmt: Statement | null = null;
 
+export function isHistoryAvailable(): boolean {
+  return dbReady;
+}
+
 export function getDbInitError(): string | null {
   return dbInitError;
 }
@@ -28,7 +32,15 @@ interface OutputChunk {
 
 let writeBuffer: OutputChunk[] = [];
 let flushInterval: NodeJS.Timeout | null = null;
-const activeSessionIds = new Set<string>();
+interface ActiveSession {
+  title: string;
+  createdAt: number;
+  connectionType: string;
+  connectionTarget: string;
+  recorded: boolean;
+}
+
+const activeSessions = new Map<string, ActiveSession>();
 
 function deleteSessionIds(ids: string[]): void {
   if (!db || ids.length === 0) return;
@@ -49,15 +61,10 @@ const ANSI_REGEX = new RegExp(
 );
 
 export function initHistoryDb() {
-  if (dbReady || db) return;
-
-  const Database = require("better-sqlite3") as typeof import("better-sqlite3");
-
-  if (!fs.existsSync(DB_DIR)) {
-    fs.mkdirSync(DB_DIR, { recursive: true });
-  }
-
+  if (dbReady) return;
   try {
+    const Database = require("better-sqlite3") as typeof import("better-sqlite3");
+    if (!fs.existsSync(DB_DIR)) fs.mkdirSync(DB_DIR, { recursive: true });
     db = new Database(DB_FILE);
     db.pragma("journal_mode = WAL");
     db.pragma("synchronous = NORMAL");
@@ -122,6 +129,7 @@ export function initHistoryDb() {
   } catch (err: any) {
     console.error("Failed to initialize history DB:", err);
     dbInitError = err instanceof Error ? err.message : String(err);
+    closeDatabase();
   }
 }
 
@@ -131,25 +139,31 @@ export function startSession(
   connectionType: string,
   connectionTarget: string,
 ) {
-  activeSessionIds.add(id);
-  if (!db || !insertSessionStmt) return;
-  const config = getConfig();
-  if (config.historyLoggingEnabled === false) return;
+  const session: ActiveSession = { title, connectionType, connectionTarget, createdAt: Date.now(), recorded: false };
+  activeSessions.set(id, session);
+  if (dbReady && getConfig().historyLoggingEnabled !== false) recordSession(id, session);
+}
 
+function recordSession(id: string, session: ActiveSession): boolean {
+  if (session.recorded) return true;
+  if (!insertSessionStmt) return false;
   try {
-    insertSessionStmt.run(id, title, Date.now(), connectionType, connectionTarget);
+    insertSessionStmt.run(id, session.title, session.createdAt, session.connectionType, session.connectionTarget);
+    session.recorded = true;
+    return true;
   } catch (err) {
     console.error("DB Insert Error:", err);
+    return false;
   }
 }
 
 export function closeSession(id: string) {
-  if (!db || !updateSessionCloseStmt) return;
+  const session = activeSessions.get(id);
+  activeSessions.delete(id);
+  if (!session?.recorded || !dbReady || !updateSessionCloseStmt) return;
   flushBuffer();
-
   try {
     updateSessionCloseStmt.run(Date.now(), id);
-    activeSessionIds.delete(id);
     setTimeout(pruneHistory, 500);
   } catch (err) {
     console.error("DB Update Error:", err);
@@ -157,8 +171,9 @@ export function closeSession(id: string) {
 }
 
 export function logOutput(sessionId: string, data: string) {
-  const config = getConfig();
-  if (config.historyLoggingEnabled === false) return;
+  if (!dbReady || !insertChunkStmt || !insertSearchStmt || getConfig().historyLoggingEnabled === false) return;
+  const session = activeSessions.get(sessionId);
+  if (!session || !recordSession(sessionId, session)) return;
 
   writeBuffer.push({
     sessionId,
@@ -309,7 +324,7 @@ export function clearHistory() {
       const idleIds = db!.prepare("SELECT id FROM sessions").all() as { id: string }[];
       const idsToDelete = idleIds
         .map((row) => row.id)
-        .filter((id) => !activeSessionIds.has(id));
+        .filter((id) => !activeSessions.has(id));
       deleteSessionIds(idsToDelete);
     });
     trx();
@@ -321,12 +336,14 @@ export function clearHistory() {
 
 export function deleteSession(id: string) {
   if (!db) return;
+  flushBuffer();
   try {
     const trx = db.transaction(() => {
       db!.prepare("DELETE FROM session_search WHERE session_id = ?").run(id);
       db!.prepare("DELETE FROM sessions WHERE id = ?").run(id);
     });
     trx();
+    activeSessions.delete(id);
   } catch (err) {
     console.error("Delete Session Error:", err);
   }
@@ -370,7 +387,7 @@ function pruneHistory() {
     ).all(cutoffTime) as { id: string }[];
     const expiredIds = oldSessionRows
       .map((row) => row.id)
-      .filter((id) => !activeSessionIds.has(id));
+      .filter((id) => !activeSessions.has(id));
     const pruneBrowserStmt = db.prepare(
       "DELETE FROM browser_history WHERE timestamp < ?",
     );
@@ -390,7 +407,7 @@ function pruneHistory() {
           "SELECT id FROM sessions ORDER BY created_at ASC, id ASC",
         );
         const oldest = (oldestStmt.all() as { id: string }[])
-          .filter((row) => !activeSessionIds.has(row.id))
+          .filter((row) => !activeSessions.has(row.id))
           .slice(0, 100);
         if (oldest.length === 0) break;
 
@@ -515,15 +532,25 @@ export function cleanupHistoryDb() {
     flushBuffer();
     try {
       db.pragma("wal_checkpoint(TRUNCATE)");
-      db.close();
     } catch (err) {
-      console.error("Error closing database:", err);
+      console.error("Error checkpointing database:", err);
     }
-    db = null;
-    insertChunkStmt = null;
-    insertSearchStmt = null;
-    insertSessionStmt = null;
-    updateSessionCloseStmt = null;
-    dbReady = false;
   }
+  closeDatabase();
+  activeSessions.clear();
+  writeBuffer = [];
+}
+
+function closeDatabase() {
+  try {
+    db?.close();
+  } catch (err) {
+    console.error("Error closing database:", err);
+  }
+  db = null;
+  insertChunkStmt = null;
+  insertSearchStmt = null;
+  insertSessionStmt = null;
+  updateSessionCloseStmt = null;
+  dbReady = false;
 }

@@ -1,5 +1,8 @@
-import { initSftpManager, cleanupSftpSessions } from "../main/sftp";
-import { ipcMain } from "electron";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { tmpdir } from "node:os";
+import { initSftpManager, cleanupSftpSessions, getSftpConnectionId } from "../main/sftp";
+import { ipcMain, app } from "electron";
 import { getConfig } from "../main/config";
 
 jest.mock("electron", () => ({
@@ -137,6 +140,64 @@ describe("sftp", () => {
     expect(mockClientEnd).toHaveBeenCalledTimes(1);
   });
 
+  it("pins a host only after committing its key and refuses damaged or inaccessible stores", async () => {
+    initSftpManager();
+    const dataDir = fs.mkdtempSync(path.join(tmpdir(), "vet-known-hosts-"));
+    (app.getPath as jest.Mock).mockReturnValue(dataDir);
+    const file = path.join(dataDir, "sftp_known_hosts.json");
+    const report = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      await invoke("get-home", host.id);
+      const verify = mockClientConnect.mock.calls[0]![0].hostVerifier;
+      const key = Buffer.from("first test host key");
+      expect(verify(key)).toBe(true);
+      expect(JSON.parse(fs.readFileSync(file, "utf8"))["localhost:22"]).toBe(key.toString("base64"));
+      if (process.platform !== "win32") expect(fs.statSync(file).mode & 0o777).toBe(0o600);
+      expect(verify(key)).toBe(true);
+
+      cleanupSftpSessions();
+      await invoke("get-home", host.id);
+      const reconnect = mockClientConnect.mock.calls[1]![0].hostVerifier;
+      expect(reconnect(Buffer.from("different test key"))).toBe(false);
+      for (const contents of ["[", "[]", '{"localhost:22":null}']) {
+        fs.writeFileSync(file, contents);
+        expect(reconnect(key)).toBe(false);
+        expect(fs.readFileSync(file, "utf8")).toBe(contents);
+      }
+      fs.writeFileSync(file, "{}");
+      const syncFs = require("fs") as typeof fs;
+      const denied = Object.assign(new Error("Permission denied"), { code: "EACCES" });
+      const read = jest.spyOn(syncFs, "readFileSync").mockImplementationOnce(() => { throw denied; });
+      try { expect(reconnect(key)).toBe(false); } finally { read.mockRestore(); }
+      const rename = jest.spyOn(syncFs, "renameSync").mockImplementationOnce(() => { throw denied; });
+      try { expect(reconnect(key)).toBe(false); } finally { rename.mockRestore(); }
+      expect(fs.readFileSync(file, "utf8")).toBe("{}");
+      expect(fs.readdirSync(dataDir)).toEqual(["sftp_known_hosts.json"]);
+    } finally {
+      report.mockRestore();
+      (app.getPath as jest.Mock).mockReturnValue("/tmp");
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("uses a prompted profile password for one connection attempt and rejects stale prompts", async () => {
+    (getConfig as jest.Mock).mockReturnValue({ sshHosts: [{ ...host, password: "" }] });
+    initSftpManager();
+    const id = getSftpConnectionId(host.id);
+    expect(await invoke("get-home", host.id, id)).toMatchObject({ message: expect.stringContaining("Password required") });
+    invoke("set-temp-password", host.id, "first", id);
+    mockClientConnect.mockImplementationOnce(() => { throw new Error("Authentication failed"); });
+    expect(await invoke("get-home", host.id, id)).toMatchObject({ message: "Authentication failed" });
+    expect(await invoke("get-home", host.id, id)).toMatchObject({ message: expect.stringContaining("Password required") });
+    invoke("set-temp-password", host.id, "retry", id);
+    await expect(invoke("get-home", host.id, id)).resolves.toBe("/");
+    expect(mockClientConnect).toHaveBeenLastCalledWith(expect.objectContaining({ password: "retry" }));
+    (getConfig as jest.Mock).mockReturnValue({ sshHosts: [{ ...host, host: "changed.test", password: "" }] });
+    mockConfigChanged?.();
+    expect(() => invoke("set-temp-password", host.id, "old prompt", id)).toThrow("connection settings changed");
+    expect(await invoke("get-home", host.id)).toMatchObject({ message: expect.stringContaining("Password required") });
+  });
+
   it("wraps SFTP promise rejections as structured __ipcError payloads and enforces write size cap", async () => {
     initSftpManager();
     const opened = await invoke("read-file", "test-host", "/notes.txt");
@@ -146,7 +207,9 @@ describe("sftp", () => {
     const writeErr = await invoke("write-file", "test-host", "/notes.txt", "data", opened.connectionId);
     expect(writeErr).toEqual({ __ipcError: true, message: "Permission denied" });
 
-    const oversized = "x".repeat(10 * 1024 * 1024 + 1);
+    const atLimit = "é".repeat(5 * 1024 * 1024);
+    expect(await invoke("write-file", "test-host", "/notes.txt", atLimit, opened.connectionId)).toBe(true);
+    const oversized = atLimit + "x";
     const sizeErr = await invoke("write-file", "test-host", "/notes.txt", oversized, opened.connectionId);
     expect(sizeErr).toEqual({
       __ipcError: true,

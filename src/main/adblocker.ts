@@ -7,6 +7,7 @@ import {
 import { session, ipcMain, BrowserWindow, app } from "electron";
 import { promises as fs } from "fs";
 import { join } from "path";
+import { pathToFileURL } from "node:url";
 import { parse } from "tldts-experimental";
 import { getConfig } from "./config";
 import { isTrustedSender } from "./ipc/ipcUtils";
@@ -134,7 +135,7 @@ export function registerAdblockerIpcHandlers(
     if (!isTrustedSender(event)) return "";
     // Dedicated browser-only preload shim — NEVER the full app preload.
     // The full preload exposes terminal/workspace/config/sftp APIs to guest pages.
-    return `file://${join(__dirname, "../preload/browser.js")}`;
+    return pathToFileURL(join(__dirname, "../preload/browser.js")).href;
   });
 
   ipcMain.handle("adblocker:get-html-replace-rules", async (_, url: string) => {

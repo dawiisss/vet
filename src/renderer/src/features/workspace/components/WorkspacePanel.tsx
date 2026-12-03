@@ -58,6 +58,8 @@ export default function WorkspacePanel({
 
         const fetchedSshHostId = info.sshHostId || null;
         if (fetchedSshHostId !== sshHostId || info.sshConnectionId !== sshConnectionId) {
+          setTempPassword("");
+          setAuthRequired(false);
           setSshHostId(fetchedSshHostId);
           setSshConnectionId(info.sshConnectionId);
           setItems([]);
@@ -134,6 +136,22 @@ export default function WorkspacePanel({
     void loadDir();
     return () => { active = false; };
   }, [cwd, sshHostId, sshConnectionId, refreshVersion]);
+
+  const submitPassword = async () => {
+    if (!sshHostId || !tempPassword) return;
+    const terminalId = activeTerminalId;
+    setTempPassword("");
+    try {
+      await window.sftpApi.setTempPassword(sshHostId, tempPassword, sshConnectionId);
+      if (activeTerminalIdRef.current !== terminalId) return;
+      setAuthRequired(false);
+      setCwd(null);
+    } catch (error) {
+      if (activeTerminalIdRef.current !== terminalId) return;
+      setAuthRequired(false);
+      setDirectoryError(error instanceof Error ? error.message : "Could not unlock the workspace");
+    }
+  };
 
   // Fetch Git status for the active directory
   useEffect(() => {
@@ -457,18 +475,7 @@ export default function WorkspacePanel({
                   type="password"
                   value={tempPassword}
                   onChange={(e) => setTempPassword(e.target.value)}
-                  onKeyDown={async (e) => {
-                    if (e.key === "Enter" && sshHostId && tempPassword) {
-                      await window.sftpApi.setTempPassword(
-                        sshHostId,
-                        tempPassword,
-                      );
-                      setTempPassword("");
-                      // Trigger a re-fetch of the home dir or root
-                      setCwd(null);
-                      setAuthRequired(false);
-                    }
-                  }}
+                  onKeyDown={(e) => { if (e.key === "Enter") void submitPassword(); }}
                   placeholder="Password..."
                   style={{
                     background: "rgba(0,0,0,0.2)",
@@ -481,17 +488,7 @@ export default function WorkspacePanel({
                   }}
                 />
                 <button
-                  onClick={async () => {
-                    if (sshHostId && tempPassword) {
-                      await window.sftpApi.setTempPassword(
-                        sshHostId,
-                        tempPassword,
-                      );
-                      setTempPassword("");
-                      setCwd(null);
-                      setAuthRequired(false);
-                    }
-                  }}
+                  onClick={submitPassword}
                   style={{
                     background:
                       "color-mix(in srgb, var(--app-blue) 15%, transparent)",

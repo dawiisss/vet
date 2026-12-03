@@ -46,6 +46,9 @@ function App() {
   const activeTabId = useTabStore((s) => s.activeTabId);
   const isDetached = useTabStore((s) => s.isDetached);
   const hibernatedTabIds = useTabStore((s) => s.hibernatedTabIds);
+  const sessionRecoveryError = useTabStore((s) => s.sessionRecoveryError);
+  const tabsReady = useTabStore((s) => s.tabsReady);
+  const [retryingSession, setRetryingSession] = useState(false);
   const initializeTabs = useTabStore((s) => s.initializeTabs);
   const onReattachTab = useTabStore((s) => s.onReattachTab);
   const pollTabLabels = useTabStore((s) => s.pollTabLabels);
@@ -99,6 +102,7 @@ function App() {
         line?: number;
         col?: number;
         view?: EditorOpenOptions['view'];
+        diffScope?: GitDiffScope;
         sshHostId?: string | null;
         sshConnectionId?: string;
       }>;
@@ -106,7 +110,7 @@ function App() {
         handleOpenFile(
           customEvent.detail.filePath,
           customEvent.detail.sshHostId,
-          { line: customEvent.detail.line, column: customEvent.detail.col, view: customEvent.detail.view, sshConnectionId: customEvent.detail.sshConnectionId },
+          { line: customEvent.detail.line, column: customEvent.detail.col, view: customEvent.detail.view, diffScope: customEvent.detail.diffScope, sshConnectionId: customEvent.detail.sshConnectionId },
         );
       }
     };
@@ -301,6 +305,23 @@ function App() {
         onOpenSettings={() => setIsSettingsOpen(true)}
         onOpenAbout={() => setIsAboutOpen(true)}
       />
+      {sessionRecoveryError !== null && (
+        <div className="app-warning-banner session-recovery" role="alert">
+          <span>Workspace restore failed. Autosave is paused. {sessionRecoveryError}</span>
+          <div className="session-recovery-actions">
+            <button disabled={!tabsReady || retryingSession} onClick={async () => {
+              setRetryingSession(true);
+              try { await useTabStore.getState().retrySessionRestore(); }
+              finally { setRetryingSession(false); }
+            }}>{retryingSession ? "Restoring…" : "Retry restore"}</button>
+            <button disabled={!tabsReady || retryingSession} onClick={() => {
+              if (window.confirm("Replace the saved workspace with the current tabs and resume autosave?")) {
+                useTabStore.getState().useCurrentWorkspace();
+              }
+            }}>Use current workspace</button>
+          </div>
+        </div>
+      )}
       {configError && (
         <div className="app-warning-banner" id="config-warning-banner">
           <div className="app-warning-banner-message">

@@ -177,8 +177,8 @@ const workspaceApi = {
     invoke<{ success: boolean; output?: string; error?: string }>("workspace:git-checkout")(cwd, branch),
   getGitLog: (cwd: string, limit?: number) =>
     invoke<GitCommitInfo[]>("workspace:git-log")(cwd, limit),
-  getGitDiff: (cwd: string, filePath: string) =>
-    invoke<string>("workspace:get-git-diff")(cwd, filePath),
+  getGitDiff: (cwd: string, filePath: string, scope?: GitDiffScope) =>
+    invoke<string>("workspace:get-git-diff")(cwd, filePath, scope),
 };
 
 const connectionsApi = {
@@ -206,8 +206,8 @@ const unwrap = async <T>(promise: Promise<T>): Promise<T> => {
 };
 
 const sftpApi: SftpApi = {
-  setTempPassword: (sshHostId: string, password: string) =>
-    invoke<void>("sftp:set-temp-password")(sshHostId, password),
+  setTempPassword: (sshHostId, password, connectionId) =>
+    invoke<void>("sftp:set-temp-password")(sshHostId, password, connectionId),
   listDir: (sshHostId, dirPath, connectionId) =>
     unwrap(invoke<WorkspaceItem[]>("sftp:list-dir")(sshHostId, dirPath, connectionId)),
   readFileHead: (sshHostId: string, filePath: string) =>

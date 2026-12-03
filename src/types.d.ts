@@ -226,7 +226,10 @@ interface GitDetailedStatus {
   untracked: Array<{ path: string }>;
 }
 
+type GitDiffScope = "staged" | "unstaged";
+
 interface EditorOpenOptions {
+  diffScope?: GitDiffScope | undefined;
   line?: number | undefined;
   column?: number | undefined;
   view?: "text" | "git-diff" | undefined;
@@ -336,7 +339,7 @@ interface WorkspaceApi {
   getGitBranches: (cwd: string) => Promise<{ current: string; all: string[] }>;
   gitCheckout: (cwd: string, branch: string) => Promise<{ success: boolean; output?: string; error?: string }>;
   getGitLog: (cwd: string, limit?: number) => Promise<GitCommitInfo[]>;
-  getGitDiff: (cwd: string, filePath: string) => Promise<string>;
+  getGitDiff: (cwd: string, filePath: string, scope?: GitDiffScope) => Promise<string>;
 }
 
 interface RemoteEditorFile {
@@ -345,7 +348,7 @@ interface RemoteEditorFile {
 }
 
 interface SftpApi {
-  setTempPassword: (sshHostId: string, password: string) => Promise<void>;
+  setTempPassword: (sshHostId: string, password: string, connectionId?: string) => Promise<void>;
   listDir: (sshHostId: string, dirPath: string, connectionId?: string) => Promise<WorkspaceItem[]>;
   readFileHead: (sshHostId: string, filePath: string) => Promise<string>;
   readFile: (sshHostId: string, filePath: string, connectionId?: string) => Promise<RemoteEditorFile>;

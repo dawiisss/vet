@@ -65,7 +65,9 @@ export default function ModalManager() {
 
   useEffect(() => {
     if (isCommandPaletteOpen) {
-      window.terminalApi.getProfiles().then(setProfiles).catch(() => { /* intentional ignore */ });
+      window.terminalApi.getProfiles().then(setProfiles).catch(() => {
+        useUIStore.getState().addToast("Failed to load workspace profiles", "error");
+      });
     }
   }, [isCommandPaletteOpen]);
 
@@ -218,7 +220,7 @@ export default function ModalManager() {
                   .then(() => {
                     useUIStore.getState().addToast(`Workspace saved as "${name.trim()}"`, "info");
                   })
-                  .catch(console.error);
+                  .catch((error: Error) => useUIStore.getState().addToast(`Failed to save profile: ${error.message}`, "error"));
               }
             }
           };

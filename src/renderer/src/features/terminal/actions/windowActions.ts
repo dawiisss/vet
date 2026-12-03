@@ -82,12 +82,7 @@ export async function detachTabAction(
     set({
       tabs: next,
       activeTabId: newActiveTabId,
-      tabActivationOrder: get().tabActivationOrder.filter(
-        (t) => t !== tabId,
-      ),
-      hibernatedTabIds: get().hibernatedTabIds.filter((t) => t !== tabId),
     });
-    if (newActiveTabId !== activeTabId) get().setActiveTabId(newActiveTabId);
     forgetEditorDocuments(tab.root);
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
@@ -116,17 +111,13 @@ export async function reattachMeAction(set: TabStoreSet, get: TabStoreGet) {
     const result = await api.reattachTab(terminalIds, tabTransferData(tab, prepared.editorDocuments));
     if (!result.success) throw new Error("Could not reattach this tab");
     terminalIds.forEach(destroyTerminalCache);
-    const activeTabId = get().activeTabId;
     set((state) => {
       const tabs = state.tabs.filter((entry) => entry.id !== tab.id);
       return {
         tabs,
         activeTabId: state.activeTabId === tab.id ? tabs[0]?.id || null : state.activeTabId,
-        tabActivationOrder: state.tabActivationOrder.filter((id) => id !== tab.id),
-        hibernatedTabIds: state.hibernatedTabIds.filter((id) => id !== tab.id),
       };
     });
-    if (get().activeTabId !== activeTabId) get().setActiveTabId(get().activeTabId);
     forgetEditorDocuments(tab.root);
     succeeded = true;
   } catch (err: unknown) {

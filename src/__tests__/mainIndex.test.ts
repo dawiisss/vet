@@ -260,7 +260,11 @@ describe("main process index", () => {
       };
       handler(event1, prefs1, { src: "https://example.com" });
       expect(event1.preventDefault).not.toHaveBeenCalled();
-      expect(prefs1.preload).toBeUndefined();
+      const bundledPreload = require("node:path").resolve(__dirname, "../preload/browser.js");
+      expect(prefs1.preload).toBe(bundledPreload);
+      const nativePrefs = { preload: bundledPreload };
+      handler(event1, nativePrefs, { src: "https://example.com" });
+      expect(nativePrefs.preload).toBe(bundledPreload);
       expect(prefs1.nodeIntegration).toBe(false);
       expect(prefs1.contextIsolation).toBe(true);
       expect(prefs1.sandbox).toBe(true);

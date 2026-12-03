@@ -66,6 +66,8 @@ jest.mock("../main/config", () => ({
 
 import {
   initHistoryDb,
+  getDbInitError,
+  isHistoryAvailable,
   startSession,
   closeSession,
   logOutput,
@@ -199,6 +201,23 @@ describe("historyDb", () => {
       });
     });
 
+    it("records only enabled intervals for terminals opened while logging was off", () => {
+      const { getConfig } = require("../main/config");
+      const id = "enabled-later";
+      startSession(id, "Existing shell", "local", "localhost");
+      logOutput(id, "disabled output");
+      expect(getSessionDetails(id)).toBeNull();
+      getConfig.mockReturnValue({ historyLoggingEnabled: true });
+      logOutput(id, "first");
+      getConfig.mockReturnValue({ historyLoggingEnabled: false });
+      logOutput(id, "disabled again");
+      getConfig.mockReturnValue({ historyLoggingEnabled: true });
+      logOutput(id, "second");
+      closeSession(id);
+      expect(getSessionDetails(id)).toMatchObject({ title: "Existing shell", closed_at: expect.any(Number) });
+      expect(getSessionTranscript(id)).toBe("firstsecond");
+    });
+
     it("does not start session when logging is disabled", () => {
       const before = getHistorySessions().length;
       startSession("disabled-test", "Disabled", "local", "localhost");
@@ -271,4 +290,26 @@ describe("historyDb", () => {
       expect(history).toHaveLength(0);
     });
   });
+  it("drops output while initialization is unavailable and resumes cleanly after retry", () => {
+    cleanupHistoryDb();
+    const database = require("better-sqlite3");
+    jest.spyOn(database.prototype, "prepare").mockImplementationOnce(() => { throw new Error("Cannot prepare statements"); });
+    const report = jest.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      initHistoryDb();
+      expect(getDbInitError()).toContain("Cannot prepare statements");
+      expect(isHistoryAvailable()).toBe(false);
+      startSession("db-recovery", "Shell", "local", "localhost");
+      for (let i = 0; i < 1000; i++) logOutput("db-recovery", "unavailable");
+      initHistoryDb();
+      expect(isHistoryAvailable()).toBe(true);
+      logOutput("db-recovery", "recovered");
+      closeSession("db-recovery");
+      expect(getSessionTranscript("db-recovery")).toBe("recovered");
+    } finally {
+      report.mockRestore();
+      jest.restoreAllMocks();
+    }
+  });
+
 });

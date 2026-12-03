@@ -31,11 +31,16 @@ function enqueueProfileWrite(task: () => Promise<void>): Promise<void> {
 
 async function writeProfilesAtomic(profiles: Record<string, unknown>): Promise<void> {
   const tempProfilesFile = `${PROFILES_FILE}.${randomUUID()}.tmp`;
-  await fs.writeFile(tempProfilesFile, JSON.stringify(profiles, null, 2), {
-    encoding: "utf-8",
-    mode: 0o600,
-  });
-  await fs.rename(tempProfilesFile, PROFILES_FILE);
+  try {
+    await fs.writeFile(tempProfilesFile, JSON.stringify(profiles, null, 2), {
+      encoding: "utf-8",
+      mode: 0o600,
+    });
+    await fs.rename(tempProfilesFile, PROFILES_FILE);
+  } catch (error) {
+    await fs.rm(tempProfilesFile, { force: true }).catch(() => { /* Preserve the write error. */ });
+    throw error;
+  }
 }
 
 export function initSessionManager(isMainSender: (sender: Electron.WebContents) => boolean) {
@@ -107,9 +112,12 @@ export function initSessionManager(isMainSender: (sender: Electron.WebContents) 
 export async function getSessionData(): Promise<unknown | null> {
   try {
     const content = await fs.readFile(SESSION_FILE, "utf-8");
-    return JSON.parse(content);
-  } catch {
-    return null;
+    const snapshot: unknown = JSON.parse(content);
+    if (!isWorkspaceSnapshot(snapshot)) throw new Error("Invalid saved workspace layout");
+    return snapshot;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
   }
 }
 
@@ -118,7 +126,7 @@ async function getProfilesData(): Promise<Record<string, unknown>> {
     const content = await fs.readFile(PROFILES_FILE, "utf-8");
     const parsed = JSON.parse(content);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      return {};
+      throw new Error("Invalid workspace profiles file");
     }
     const clean: Record<string, unknown> = Object.create(null);
     for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
@@ -127,7 +135,8 @@ async function getProfilesData(): Promise<Record<string, unknown>> {
       }
     }
     return clean;
-  } catch {
-    return {};
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return Object.create(null);
+    throw error;
   }
 }
