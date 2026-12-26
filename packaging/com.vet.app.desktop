@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Vet
+GenericName=Terminal and Editor
+Comment=GPU-accelerated terminal, native code editor, and developer workspace
+Exec=vet
+TryExec=vet
+Icon=com.vet.app
+Terminal=false
+Categories=System;TerminalEmulator;Development;
+StartupNotify=true
+StartupWMClass=com.vet.app
+Keywords=terminal;shell;editor;ssh;git;docker;

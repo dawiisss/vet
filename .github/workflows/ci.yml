@@ -3,38 +3,103 @@ name: CI
 on:
   push:
     branches: [main, dev]
+    paths-ignore:
+      - 'legacy-electron/**'
+      - '.github/workflows/electron-*.yml'
   pull_request:
     branches: [main, dev]
+    paths-ignore:
+      - 'legacy-electron/**'
+      - '.github/workflows/electron-*.yml'
+  workflow_dispatch:
+  workflow_call:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
-  test:
+  build:
+    name: Build & Test (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
     strategy:
+      fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            target: linux
+            label: Linux x86_64
+          - os: windows-latest
+            target: windows
+            label: Windows x86_64
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-node@v4
+      - name: Install Linux system dependencies
+        if: matrix.target == 'linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            python3 \
+            rpm \
+            openssh-client \
+            openssh-server \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxi-dev \
+            libvulkan-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          node-version: 22
-          cache: npm
+          components: rustfmt, clippy
 
-      - name: Install system dependencies (Linux)
-        if: matrix.os == 'ubuntu-latest'
-        run: sudo apt-get update && sudo apt-get install -y python3 make gcc g++
+      - name: Cache Cargo dependencies and build outputs
+        uses: Swatinem/rust-cache@v2
 
-      - name: Install dependencies
-        run: npm ci
+      - name: Format check
+        run: cargo fmt --all -- --check
 
-      - name: Type check
-        run: npm run typecheck
+      - name: Clippy lint
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Lint
-        run: npm run lint
+      - name: Software renderer check (tiny-skia)
+        run: cargo check -p vet --no-default-features --all-targets --locked
 
-      - name: Test
-        run: npm run test
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
 
-      - name: Build
-        run: npm run build
+      - name: Package & verify Linux artifacts
+        if: matrix.target == 'linux'
+        shell: bash
+        run: |
+          ./scripts/package_linux.sh
+          ./scripts/verify_package.sh
+
+      - name: Package & verify Windows artifacts
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: ./scripts/package_windows.ps1 -SkipTests
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: vet-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            target/dist/*.tar.gz
+            target/dist/*.deb
+            target/dist/*.rpm
+            target/dist/*.zip
+            target/dist/*.manifest
+            target/dist/SHA256SUMS

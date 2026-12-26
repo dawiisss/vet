@@ -1,0 +1,32 @@
+[package]
+name = "vet"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+vet-core = { path = "../core" }
+vet-editor = { path = "../editor" }
+vet-platform = { path = "../platform" }
+vet-remote = { path = "../remote" }
+vet-storage = { path = "../storage" }
+vet-terminal = { path = "../terminal" }
+vet-workspace = { path = "../workspace" }
+async-channel = "2"
+log = "0.4"
+png = "0.18"
+iced = { version = "0.14", default-features = false, features = ["advanced", "canvas", "tiny-skia", "thread-pool", "crisp"] }
+
+[target.'cfg(all(unix, not(target_os = "macos")))'.dependencies]
+iced = { version = "0.14", default-features = false, features = ["x11", "wayland"] }
+
+[features]
+default = ["gpu"]
+gpu = ["iced/wgpu"]
+
+[dev-dependencies]
+tempfile = "3"

@@ -1,0 +1,321 @@
+use vet_terminal::{
+    Screen, Size,
+    ansi::{Color, Rgb},
+    grid::{Dimensions, Scroll},
+    index::{Column, Line, Point, Side},
+    selection::{Selection, SelectionType},
+    term::{TermMode, cell::Flags},
+};
+
+fn size() -> Size {
+    Size::new(32, 5, 9, 18)
+}
+fn text(s: &Screen) -> String {
+    s.term.bounds_to_string(
+        Point::new(s.term.topmost_line(), Column(0)),
+        Point::new(s.term.bottommost_line(), s.term.last_column()),
+    )
+}
+
+#[test]
+fn split_sequences_match_single_write_including_history() {
+    let bytes="0\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n\x1b]2;Bash – ✓\x1b\\\x1b[38;2;5;120;195mA界e\u{301}\x1b[0m\x1b[6n".as_bytes();
+    let mut whole = Screen::new(size());
+    let expected = whole.feed(bytes);
+    assert_eq!(expected, b"\x1b[5;5R");
+    assert_eq!(whole.term.grid().history_size(), 3);
+    for mut seed in 0..64usize {
+        let mut s = Screen::new(size());
+        let mut result = Vec::new();
+        let mut remaining = bytes;
+        while !remaining.is_empty() {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            let len = remaining.len().min(seed % 11 + 1);
+            result.extend(s.feed(&remaining[..len]));
+            remaining = &remaining[len..];
+        }
+        assert_eq!(s.title, "Bash – ✓");
+        assert_eq!(s.term.grid().cursor.point, whole.term.grid().cursor.point);
+        assert_eq!(s.term.total_lines(), whole.term.total_lines());
+        for row in whole.term.topmost_line().0..=whole.term.bottommost_line().0 {
+            assert_eq!(s.term.grid()[Line(row)], whole.term.grid()[Line(row)]);
+        }
+        assert_eq!(result, expected);
+    }
+}
+
+#[test]
+fn truecolour_unicode_and_selection() {
+    let mut s = Screen::new(size());
+    s.feed("\x1b[38;2;1;2;3m界e\u{301}".as_bytes());
+    let start = Point::new(Line(0), Column(0));
+    let end = Point::new(Line(0), Column(2));
+    assert_eq!(
+        s.term.grid()[start].fg,
+        Color::Spec(Rgb { r: 1, g: 2, b: 3 })
+    );
+    assert!(s.term.grid()[start].flags.contains(Flags::WIDE_CHAR));
+    assert_eq!(s.term.grid()[end].zerowidth(), Some(&['\u{301}'][..]));
+    let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
+    sel.update(end, Side::Right);
+    s.term.selection = Some(sel);
+    assert_eq!(s.term.selection_to_string().as_deref(), Some("界e\u{301}"));
+}
+
+#[test]
+fn alternate_screen_and_terminal_modes() {
+    let mut s = Screen::new(size());
+    s.feed(b"normal\x1b[?1049h\x1b[Hother\x1b[?1h\x1b[?2004h\x1b[?1002h\x1b[?1006h");
+    assert!(s.term.mode().contains(
+        TermMode::APP_CURSOR
+            | TermMode::ALT_SCREEN
+            | TermMode::BRACKETED_PASTE
+            | TermMode::MOUSE_DRAG
+            | TermMode::SGR_MOUSE
+    ));
+    assert!(text(&s).contains("other"));
+    s.feed(b"\x1b[?1049l");
+    assert!(!s.term.mode().contains(TermMode::ALT_SCREEN));
+    assert!(text(&s).contains("normal"));
+    assert!(!text(&s).contains("other"));
+}
+
+#[test]
+fn resize_while_receiving_and_safe_queries() {
+    let mut s = Screen::new(size());
+    s.feed(b"abc\x1b[");
+    s.resize(Size::new(47, 13, 10, 21));
+    assert_eq!(s.feed(b"18t"), b"\x1b[8;13;47t");
+    assert_eq!(s.feed(b"\x1b[14t"), b"\x1b[4;273;470t");
+    assert!(s.feed(b"\x1b]52;c;?\x07\x1b]52;c;Zm9v\x07").is_empty());
+}
+
+#[test]
+fn search_wraps_and_pages_scrollback() {
+    let mut s = Screen::new(size());
+    s.feed(b"first hit1\r\n2\r\n3\r\n4\r\n5\r\n6\r\nlast hit2");
+    s.term.scroll_display(Scroll::Top);
+    s.find("hit[12]", false).unwrap();
+    let first = s.found.clone().unwrap();
+    s.find("hit[12]", false).unwrap();
+    assert_ne!(s.found.as_ref(), Some(&first));
+    s.find("hit[12]", true).unwrap();
+    assert_eq!(s.found, Some(first));
+    assert!(s.find("[", false).unwrap_err().contains("regex"));
+    assert_eq!(s.find("absent", false).unwrap_err(), "No matches");
+}
+
+// VTE observer check: the second VTE observer can see custom sequences
+// without granting output permission to open files or allocate image buffers.
+#[test]
+fn fragmented_osc_and_sixel_can_be_observed_separately() {
+    use alacritty_terminal::vte::{Params, Parser, Perform};
+    #[derive(Default)]
+    struct Probe {
+        edit: Option<String>,
+        sixel: bool,
+        column: Option<u8>,
+    }
+    impl Perform for Probe {
+        fn osc_dispatch(&mut self, p: &[&[u8]], _: bool) {
+            if let [b"999", b"edit", path @ ..] = p {
+                self.edit = String::from_utf8(path.join(&b';')).ok();
+            }
+        }
+        fn hook(&mut self, _: &Params, intermediate: &[u8], ignore: bool, action: char) {
+            self.sixel = !ignore && intermediate.is_empty() && action == 'q';
+        }
+        fn put(&mut self, b: u8) {
+            if self.sixel && (63..=126).contains(&b) {
+                self.column = Some(b - 63);
+            }
+        }
+        fn unhook(&mut self) {
+            self.sixel = false;
+        }
+    }
+    let mut probe = Probe::default();
+    let mut parser = Parser::new();
+    let mut screen = Screen::new(size());
+    for byte in b"\x1b]999;edit;a;b.rs\x07\x1bPq~\x1b\\text" {
+        parser.advance(&mut probe, &[*byte]);
+        screen.feed(&[*byte]);
+    }
+    assert_eq!(probe.edit.as_deref(), Some("a;b.rs"));
+    assert_eq!(probe.column, Some(0b111111));
+    assert!(!probe.sixel);
+    assert_eq!(text(&screen).trim(), "text");
+}
+
+#[test]
+fn interrupted_sync_update_flushes_before_exit() {
+    let mut s = Screen::new(size());
+    s.feed(b"\x1b[?2026hfinal bytes");
+    assert!(s.sync_deadline().is_some());
+    s.flush_sync();
+    assert!(text(&s).contains("final bytes"));
+    assert!(s.sync_deadline().is_none());
+}
+
+#[test]
+fn sixel_decodes_scrolls_and_rejects_malformed_input_safely() {
+    let mut s = Screen::new(size());
+    // Solid 12x12 green block (#2;2;0;100;0 + two 6-pixel bands of 12 '~' pixels).
+    s.feed(b"\x1bPq#2;2;0;100;0#2!12~-!12~\x1b\\");
+    assert_eq!(s.images.len(), 1);
+    assert_eq!(s.images[0].width, 12);
+    assert_eq!(s.images[0].height, 12);
+    assert_eq!(s.images[0].anchor_line, 0);
+    assert_eq!(s.images[0].spans.len(), 1); // vertically + horizontally coalesced!
+    assert_eq!(s.images[0].spans[0].g, 255);
+
+    // Scrolling into history shifts the image anchor upward cleanly.
+    s.feed(b"\r\n1\r\n2\r\n3\r\n4\r\n5\r\n6\r\n");
+    assert!(s.images[0].anchor_line < 0);
+
+    // Malformed / absurdly large repeat count leaves terminal usable and bounded.
+    s.feed(b"\x1bPq!999999999~#9999;2;999;999;999~\x1b\\still-alive");
+    assert!(text(&s).contains("still-alive"));
+}
+
+#[test]
+fn link_detection_supports_safe_urls_and_spaced_file_paths() {
+    use vet_terminal::{LinkTarget, detect_link_at};
+    let dir = std::env::temp_dir().join(format!("vet-links-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let spaced = dir.join("my notes.rs");
+    std::fs::write(&spaced, "fn a() {}\n").unwrap();
+
+    // Safe https URL accepted; javascript: and file:// rejected.
+    let line = "See https://example.com/docs and javascript:alert(1) and file:///etc/passwd";
+    assert_eq!(
+        detect_link_at(line, 10, &dir),
+        Some(LinkTarget::Url("https://example.com/docs".to_owned()))
+    );
+    assert_eq!(detect_link_at(line, 38, &dir), None);
+    assert_eq!(detect_link_at(line, 62, &dir), None);
+
+    // Quoted file with spaces + :line:col
+    let quoted = "open \"my notes.rs\":4:2 now";
+    assert_eq!(
+        detect_link_at(quoted, 10, &dir),
+        Some(LinkTarget::FilePath {
+            path: spaced.clone(),
+            line: Some(4),
+            col: Some(2),
+        })
+    );
+
+    // Unquoted file with spaces directly on line
+    let unquoted = "my notes.rs";
+    assert_eq!(
+        detect_link_at(unquoted, 4, &dir),
+        Some(LinkTarget::FilePath {
+            path: spaced.clone(),
+            line: None,
+            col: None,
+        })
+    );
+
+    // Box-drawing borders, Markdown parens, balanced Wikipedia parens, and trailing punctuation.
+    let boxed = "│http://localhost:5173/│";
+    assert_eq!(
+        detect_link_at(boxed, 5, &dir),
+        Some(LinkTarget::Url("http://localhost:5173/".to_owned()))
+    );
+    let md = "[docs](https://en.wikipedia.org/wiki/Rust_(programming_language)).";
+    assert_eq!(
+        detect_link_at(md, 12, &dir),
+        Some(LinkTarget::Url(
+            "https://en.wikipedia.org/wiki/Rust_(programming_language)".to_owned()
+        ))
+    );
+    // Clicking the trailing closing paren or period outside the URL returns None.
+    assert_eq!(detect_link_at(md, md.chars().count() - 2, &dir), None);
+    assert_eq!(detect_link_at(md, md.chars().count() - 1, &dir), None);
+
+    // Multi-byte UTF-8 characters (e.g. prompt arrow '➜' and emoji) must never panic at any column.
+    let multibyte = "  ➜  ~ \"my notes.rs\":4:2 🔗 https://example.com";
+    for col in 0..multibyte.chars().count() {
+        let _ = detect_link_at(multibyte, col, &dir);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn screen_detect_link_supports_osc8_wrapped_urls_and_wide_chars() {
+    use vet_terminal::{
+        LinkTarget,
+        index::{Column, Line, Point},
+    };
+    let dir = std::env::temp_dir();
+
+    // 1. OSC 8 explicit hyperlink with custom label + rejection of unsafe javascript: OSC 8.
+    let mut s = Screen::new(Size::new(40, 10, 9, 20));
+    s.feed(b"\x1b]8;;https://example.com/osc8\x1b\\Click Here\x1b]8;;\x1b\\ ");
+    s.feed(b"\x1b]8;;javascript:alert(1)\x1b\\BadLink\x1b]8;;\x1b\\");
+    let matched = s
+        .detect_link_at(Point::new(Line(0), Column(3)), &dir)
+        .expect("OSC 8 https link should be detected");
+    assert_eq!(
+        matched.target,
+        LinkTarget::Url("https://example.com/osc8".to_owned())
+    );
+    assert_eq!(matched.cells.len(), "Click Here".len());
+    assert_eq!(matched.cells.first(), Some(&Point::new(Line(0), Column(0))));
+    assert_eq!(matched.cells.last(), Some(&Point::new(Line(0), Column(9))));
+    assert_eq!(
+        s.detect_link_at(Point::new(Line(0), Column(13)), &dir),
+        None
+    );
+
+    // 2. Soft-wrapped URL across two lines in a narrow 30-column screen.
+    let mut wrapped = Screen::new(Size::new(30, 10, 9, 20));
+    let long_url = "https://example.com/very/long/path/wrapping/nextline";
+    wrapped.feed(format!("Go: {long_url}").as_bytes());
+    let from_line0 = wrapped
+        .detect_link_at(Point::new(Line(0), Column(10)), &dir)
+        .expect("wrapped URL should match on first line");
+    let from_line1 = wrapped
+        .detect_link_at(Point::new(Line(1), Column(5)), &dir)
+        .expect("wrapped URL should match on continuation line");
+    assert_eq!(from_line0.target, LinkTarget::Url(long_url.to_owned()));
+    assert_eq!(from_line0, from_line1);
+    assert!(from_line0.cells.iter().any(|p| p.line == Line(0)));
+    assert!(from_line0.cells.iter().any(|p| p.line == Line(1)));
+
+    // 3. Wide emoji preceding a URL does not skew column hit-testing.
+    let mut wide = Screen::new(Size::new(50, 5, 9, 20));
+    wide.feed("🔗🚀 https://example.org/ok".as_bytes());
+    // 🔗 takes cols 0..2, 🚀 takes cols 2..4, space is col 4, URL starts at col 5.
+    let hit = wide
+        .detect_link_at(Point::new(Line(0), Column(5)), &dir)
+        .expect("URL after wide emoji should match at exact column");
+    assert_eq!(
+        hit.target,
+        LinkTarget::Url("https://example.org/ok".to_owned())
+    );
+    assert_eq!(hit.cells.first(), Some(&Point::new(Line(0), Column(5))));
+}
+
+#[test]
+fn osc_999_edit_requests_parse_safely_across_chunks_and_reject_bad_payloads() {
+    let mut screen = Screen::new(Size::new(80, 24, 9, 20));
+
+    // Fragmented OSC 999 with spaces, literal '#', and :line:col.
+    screen.feed(b"\x1b]999;edit;my ");
+    screen.feed(b"note#1.rs:12:5\x07");
+    let reqs = screen.take_edit_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].raw_path, "my note#1.rs");
+    assert_eq!(reqs[0].line, Some(12));
+    assert_eq!(reqs[0].col, Some(5));
+
+    // Invalid UTF-8, DEL control characters, and oversized payloads are dropped silently.
+    screen.feed(b"\x1b]999;edit;bad\x7fpath\x07");
+    screen.feed(b"\x1b]999;edit;bad\xffpath\x07");
+    let huge = format!("\x1b]999;edit;{}\x07", "a".repeat(2000));
+    screen.feed(huge.as_bytes());
+    assert!(screen.take_edit_requests().is_empty());
+}

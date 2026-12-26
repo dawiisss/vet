@@ -97,5 +97,11 @@ Thumbs.db
 # Local electron-updater dev config
 dev-app-update.yml
 
+# Rust build outputs and local tooling
+/target/
+/.tools/
+/.local/
+__pycache__/
+
 # Agent configs (should never be committed)
 .agents/

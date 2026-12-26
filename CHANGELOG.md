@@ -2,7 +2,25 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [2.0.0] - 2026-12-26
+
+### Added
+
+- **Native Rust rewrite promoted to primary app (`vet`)**: Replaced the Electron + React runtime at the repository root with a pure-Rust native desktop app built on Iced (`wgpu` GPU renderer with `tiny-skia` software fallback), `alacritty_terminal`, `portable-pty`, and bundled SQLite FTS5.
+- **Linux and Windows 10/11 support**: Native Wayland/X11 + Unix PTY support on Linux and Win32/DX12 + ConPTY, DPAPI keyring, CIM/netstat metrics & listening ports, loopback `SSH_ASKPASS`, and `scripts/package_windows.ps1` on Windows.
+- **Full workspace feature set**: Multi-window/tab/recursive split terminal (Top/Left/Right tab bars, drag-and-drop detaching, right-click context menus, terminal hibernation, Sixel, `Ctrl+Click` links), 52-language native code editor with inline Tab completion and native diff viewer, 20 color themes + JSON5 hot-reloading settings, unified Command Palette and Quick Open, and all 12 sidebar panels (Workspace, Search, Git, Profiles, Scripts, Docker, Listening Ports, System Monitor, Snippets, Clipboard, SSH/SFTP, and History).
+- **CI and Release automation**: Added Linux + Windows GitHub Actions build, test, and packaging workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`).
+
+### Changed
+
+- Moved the previous Electron implementation into `legacy-electron/` with dedicated opt-in workflows (`electron-ci.yml`, `electron-release.yml`).
+- Retired the embedded browser in the native Rust build; external links open in the system browser.
+
+### Legacy Electron Notes (moved to `legacy-electron/`)
+
+- Foreground terminals forward the first echo immediately and batch rapid output. Each pane receives only its own output and exit events.
+- History now uses indexed scrollback, transcript and recent visit queries. Bursts of terminal output are written in batches.
+- Vet loads CodeMirror when an editor opens. On Linux, idle terminal title updates read procfs directly to avoid spawning `ps` for each tab.
 
 ## [1.5.5] - 2026-12-03
 
