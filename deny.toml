@@ -1,0 +1,19 @@
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+
+[licenses]
+allow = [
+    "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause",
+    "ISC", "Zlib", "Unlicense", "CC0-1.0",
+    # Boost Software License 1.0 (OSI-approved permissive; used by Windows clipboard crates via iced).
+    "BSL-1.0",
+    # Unicode data and tables. Retain the applicable Unicode notices.
+    "Unicode-3.0",
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
