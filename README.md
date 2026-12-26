@@ -30,7 +30,7 @@ To run against an isolated disposable profile directory:
 cargo run --release --locked -- --profile "$(mktemp -d)"
 ```
 
-Package local Linux release artifacts (`.tar.gz`, `.deb`, `.rpm`, `SHA256SUMS`):
+Package local Linux release artifacts (`.tar.gz`, `.deb`, `.rpm`, `.pkg.tar.zst`, `.AppImage`, `SHA256SUMS`):
 
 ```sh
 ./scripts/package_linux.sh

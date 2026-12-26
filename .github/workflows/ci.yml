@@ -49,6 +49,10 @@ jobs:
             pkg-config \
             python3 \
             rpm \
+            libarchive-tools \
+            zstd \
+            curl \
+            file \
             openssh-client \
             openssh-server \
             libxkbcommon-dev \
@@ -58,6 +62,9 @@ jobs:
             libxrandr-dev \
             libxi-dev \
             libvulkan-dev
+          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o /tmp/appimagetool
+          chmod +x /tmp/appimagetool
+          echo "APPIMAGETOOL=/tmp/appimagetool" >> "$GITHUB_ENV"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -100,6 +107,8 @@ jobs:
             target/dist/*.tar.gz
             target/dist/*.deb
             target/dist/*.rpm
+            target/dist/*.pkg.tar.zst
+            target/dist/*.AppImage
             target/dist/*.zip
             target/dist/*.manifest
             target/dist/SHA256SUMS
