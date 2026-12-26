@@ -4,9 +4,8 @@ use std::fs;
 use std::{
     io::{BufRead, BufReader},
     process::{Command, Stdio},
-    thread,
-    time::Duration,
 };
+use std::{thread, time::Duration};
 #[cfg(unix)]
 use tempfile::tempdir;
 #[cfg(unix)]
@@ -302,7 +301,7 @@ Inter-|   Receive |  Transmit
     assert_eq!(format_rate(1024.0 * 1024.0), "1.0 MiB/s");
     assert_eq!(format_uptime(90_061), "1d 1h 1m");
 
-    // Live sampling on Linux host.
+    // Live sampling on the current host (Linux /proc or Windows CIM).
     let mut mon = SystemMonitor::new();
     let s1 = mon.sample();
     thread::sleep(Duration::from_millis(60));
@@ -313,14 +312,15 @@ Inter-|   Receive |  Transmit
     assert!(s2.app_rss_bytes > 0);
     assert!(s2.uptime_secs > 0);
     assert!((0.0..=100.0).contains(&s2.cpu_percent));
-    // Every reported mount must be a deduplicated /dev/ physical device.
+    // Every reported mount must be a deduplicated physical device (`/dev/` on Linux, drive letter on Windows).
     let mut seen = std::collections::HashSet::new();
     for m in &s1.mounts {
-        assert!(
-            m.device.starts_with("/dev/"),
-            "non-physical mount {}",
-            m.device
-        );
+        let valid_physical = if cfg!(windows) {
+            m.device.contains(':')
+        } else {
+            m.device.starts_with("/dev/")
+        };
+        assert!(valid_physical, "non-physical mount {}", m.device);
         assert!(
             seen.insert(&m.device),
             "duplicate mount device {}",
