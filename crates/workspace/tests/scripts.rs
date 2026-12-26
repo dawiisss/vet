@@ -113,7 +113,7 @@ tasks:
         .iter()
         .find(|t| t.source == TaskSource::Npm && t.name == "weird$(touch pwned)")
         .unwrap();
-    assert_eq!(weird.program, "npm");
+    assert_eq!(weird.program, if cfg!(windows) { "npm.cmd" } else { "npm" });
     assert_eq!(weird.args, vec!["run", "--", "weird$(touch pwned)"]);
 
     assert!(has(TaskSource::Cargo, "test"));

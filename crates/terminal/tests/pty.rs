@@ -31,6 +31,7 @@ fn collect(mut session: Session) -> (String, u32) {
     rx.recv_timeout(Duration::from_secs(12))
         .expect("PTY did not complete")
 }
+
 const SMALL: Size = Size {
     rows: 25,
     cols: 80,
@@ -50,6 +51,7 @@ fn failed_launch_is_recoverable() {
     );
 }
 
+#[cfg(unix)]
 fn shell(script: &str) -> Session {
     let mut cmd = Launch::local().unwrap();
     cmd.program = "/bin/sh".into();
@@ -59,6 +61,7 @@ fn shell(script: &str) -> Session {
     Session::spawn(&cmd, SMALL).unwrap()
 }
 
+#[cfg(unix)]
 #[test]
 fn interactive_input_and_resize() {
     let pty = shell("read -r line; stty size; pwd; echo \"$TERM:$VET_TEST:$line\"; exit 7");
@@ -72,6 +75,7 @@ fn interactive_input_and_resize() {
     assert_eq!(code, 7);
 }
 
+#[cfg(unix)]
 #[test]
 fn final_output_drains_before_exit_under_backpressure() {
     let pty = shell("head -c 1200000 /dev/zero | tr '\\000' z; printf DONE");
@@ -81,6 +85,7 @@ fn final_output_drains_before_exit_under_backpressure() {
     assert!(text.ends_with("DONE"));
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn drop_reaps_child() {
     let pty = shell("exec sleep 30");
@@ -89,6 +94,7 @@ fn drop_reaps_child() {
     assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn commands_receive_literal_arguments_and_isolated_environment() {
     let mut launch = Launch::local().unwrap();
@@ -101,10 +107,11 @@ fn commands_receive_literal_arguments_and_isolated_environment() {
     ];
     launch.env.push(("SAMPLE".into(), "local profile".into()));
     let (text, code) = collect(Session::spawn(&launch, SMALL).unwrap());
-    assert_eq!(text, "local profile:a $b;#c");
+    assert_eq!(text.trim_end_matches(['\r', '\n']), "local profile:a $b;#c");
     assert_eq!(code, 0);
 }
 
+#[cfg(unix)]
 #[test]
 fn independent_sessions_keep_distinct_output() {
     let one = shell("read -r data; printf 'first=%s' \"$data\"");
@@ -115,4 +122,15 @@ fn independent_sessions_keep_distinct_output() {
     let b = collect(two).0;
     assert!(a.contains("first=alpha") && !a.contains("beta"));
     assert!(b.contains("second=beta") && !b.contains("alpha"));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_conpty_spawns_runs_and_exits_cleanly() {
+    let mut launch = Launch::local().unwrap();
+    launch.program = "cmd.exe".into();
+    launch.args = vec!["/C".into(), "echo VET_CONPTY_OK".into()];
+    let (text, code) = collect(Session::spawn(&launch, SMALL).unwrap());
+    assert!(text.contains("VET_CONPTY_OK"), "status={code}, {text:?}");
+    assert_eq!(code, 0);
 }

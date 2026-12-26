@@ -10337,14 +10337,27 @@ mod tests {
         assert_eq!(app.windows_ui[&win].help_overlay, None);
     }
 
+    fn test_sleep_launch(cwd: &Path) -> Launch {
+        let mut launch = Launch::local().unwrap();
+        launch.cwd = cwd.to_path_buf();
+        #[cfg(windows)]
+        {
+            launch.program = "cmd.exe".into();
+            launch.args = vec!["/C".into(), "ping -n 30 127.0.0.1 > NUL".into()];
+        }
+        #[cfg(not(windows))]
+        {
+            launch.program = "/bin/sh".into();
+            launch.args = vec!["-c".into(), "sleep 30".into()];
+        }
+        launch
+    }
+
     #[test]
     fn staged_restore_rolls_back_pty_children_pauses_autosave_and_recovers_on_retry() {
         let dir = tempdir().unwrap();
         let data_dir = dir.path().join("data");
-        let mut launch = Launch::local().unwrap();
-        launch.cwd = dir.path().to_path_buf();
-        launch.program = "/bin/sh".into();
-        launch.args = vec!["-c".into(), "sleep 30".into()];
+        let launch = test_sleep_launch(dir.path());
 
         let (mut app, _) = App::boot(BootConfig {
             launch: launch.clone(),
@@ -10530,10 +10543,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let file = dir.path().join("notes.rs");
         fs::write(&file, "line1\nline2\nline3 abcdef\n").unwrap();
-        let mut launch = Launch::local().unwrap();
-        launch.cwd = dir.path().to_path_buf();
-        launch.program = "/bin/sh".into();
-        launch.args = vec!["-c".into(), "sleep 30".into()];
+        let launch = test_sleep_launch(dir.path());
 
         let (mut app, _) = App::boot(BootConfig {
             launch,

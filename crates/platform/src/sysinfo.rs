@@ -893,28 +893,29 @@ pub fn parse_windows_sysinfo_lines(text: &str) -> SystemSnapshot {
 
 #[cfg(windows)]
 fn query_windows_sysinfo() -> Option<SystemSnapshot> {
-    let pid = std::process::id();
-    let script = format!(concat!(
+    let pid = std::process::id().to_string();
+    let script = concat!(
         "$os = Get-CimInstance Win32_OperatingSystem; ",
         "$cpu = (Get-CimInstance Win32_Processor | Measure-Object -Property LoadPercentage -Average).Average; ",
-        "if ($null -ne $cpu) {{ \"CPU_PCT=$([math]::Round($cpu,1))\" }}; ",
+        "if ($null -ne $cpu) { \"CPU_PCT=$([math]::Round($cpu,1))\" }; ",
         "\"CPU_CORES=$([Environment]::ProcessorCount)\"; ",
-        "if ($os) {{ ",
+        "if ($os) { ",
         "\"MEM_TOTAL_KIB=$($os.TotalVisibleMemorySize)\"; ",
         "\"MEM_FREE_KIB=$($os.FreePhysicalMemory)\"; ",
         "$pt = [int64]$os.TotalVirtualMemorySize - [int64]$os.TotalVisibleMemorySize; ",
         "$pf = [int64]$os.FreeVirtualMemory - [int64]$os.FreePhysicalMemory; ",
         "\"SWAP_TOTAL_KIB=$([math]::Max(0,$pt))\"; ",
         "\"SWAP_FREE_KIB=$([math]::Max(0,$pf))\"; ",
-        "if ($os.LastBootUpTime) {{ \"UPTIME_SECS=$([uint64]((Get-Date) - $os.LastBootUpTime).TotalSeconds)\" }} ",
-        "}}; ",
-        "$p = Get-Process -Id {pid} -ErrorAction SilentlyContinue; ",
-        "if ($p) {{ \"APP_RSS_BYTES=$($p.WorkingSet64)\" }}; ",
-        "Get-CimInstance Win32_LogicalDisk -Filter \"DriveType=3\" | ForEach-Object {{ ",
-        "\"DISK`t$($_.DeviceID)`t$($_.FileSystem)`t$($_.Size)`t$($_.FreeSpace)\" }}; ",
+        "if ($os.LastBootUpTime) { \"UPTIME_SECS=$([uint64]((Get-Date) - $os.LastBootUpTime).TotalSeconds)\" } ",
+        "}; ",
+        "$p = Get-Process -Id __PID__ -ErrorAction SilentlyContinue; ",
+        "if ($p) { \"APP_RSS_BYTES=$($p.WorkingSet64)\" }; ",
+        "Get-CimInstance Win32_LogicalDisk -Filter \"DriveType=3\" | ForEach-Object { ",
+        "\"DISK`t$($_.DeviceID)`t$($_.FileSystem)`t$($_.Size)`t$($_.FreeSpace)\" }; ",
         "$b = Get-CimInstance Win32_Battery -ErrorAction SilentlyContinue | Select-Object -First 1; ",
-        "if ($b) {{ \"BAT_PCT=$($b.EstimatedChargeRemaining)\"; \"BAT_CHARGING=$(if ($b.BatteryStatus -eq 2 -or $b.BatteryStatus -eq 6 -or $b.BatteryStatus -eq 7 -or $b.BatteryStatus -eq 8) {{ 1 }} else {{ 0 }})\" }}"
-    ));
+        "if ($b) { \"BAT_PCT=$($b.EstimatedChargeRemaining)\"; \"BAT_CHARGING=$(if ($b.BatteryStatus -eq 2 -or $b.BatteryStatus -eq 6 -or $b.BatteryStatus -eq 7 -or $b.BatteryStatus -eq 8) { 1 } else { 0 })\" }"
+    )
+    .replace("__PID__", &pid);
     let mut cmd = Command::new("powershell");
     crate::no_window(&mut cmd);
     let out = cmd
