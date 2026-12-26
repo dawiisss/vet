@@ -190,6 +190,26 @@ verify_sha256() {
 
 installed=false
 
+# Legacy v1.x Electron packages created an untracked `/usr/bin/vet -> /opt/Vet/vet`
+# symlink via a post-install hook, which conflicts when upgrading to v2.x (where
+# `/usr/bin/vet` is tracked directly by the package manager).
+cleanup_legacy_vet_symlink() {
+  if [ -L /usr/bin/vet ] && [ "$(readlink /usr/bin/vet 2>/dev/null || true)" = "/opt/Vet/vet" ]; then
+    local owned=false
+    if command -v pacman >/dev/null 2>&1 && pacman -Qo /usr/bin/vet >/dev/null 2>&1; then
+      owned=true
+    elif command -v dpkg-query >/dev/null 2>&1 && dpkg-query -S /usr/bin/vet >/dev/null 2>&1; then
+      owned=true
+    elif command -v rpm >/dev/null 2>&1 && rpm -qf /usr/bin/vet >/dev/null 2>&1; then
+      owned=true
+    fi
+    if [ "$owned" = false ]; then
+      echo -e "${YELLOW}Removing legacy v1.x untracked symlink /usr/bin/vet -> /opt/Vet/vet...${NC}"
+      sudo rm -f /usr/bin/vet
+    fi
+  fi
+}
+
 # Handle existing Arch AUR installation
 if [ "$PACKAGE_SOURCE" = "aur" ]; then
   if ! command -v git >/dev/null 2>&1 || ! command -v makepkg >/dev/null 2>&1; then
@@ -225,6 +245,7 @@ if [ "$installed" = false ] && [ "$IS_ARCH" = true ] && [ "$PACKAGE_SOURCE" != "
     else
       echo -e "${BLUE}Installing Vet ${TAG_NAME} via pacman...${NC}"
     fi
+    cleanup_legacy_vet_symlink
     sudo pacman -U --noconfirm "$PACMAN_FILE"
     echo -e "${GREEN}Vet ${TAG_NAME} has been installed via pacman.${NC}"
     installed=true
@@ -248,6 +269,7 @@ if [ "$installed" = false ] && [ "$IS_DEB" = true ] && [ "$PACKAGE_SOURCE" != "a
     else
       echo -e "${BLUE}Installing Vet ${TAG_NAME} via APT...${NC}"
     fi
+    cleanup_legacy_vet_symlink
     deb_success=false
     if command -v apt >/dev/null 2>&1; then
       if sudo apt install -y "$DEB_FILE"; then
@@ -289,6 +311,7 @@ if [ "$installed" = false ] && [ "$IS_RPM" = true ] && [ "$PACKAGE_SOURCE" != "a
     else
       echo -e "${BLUE}Installing Vet ${TAG_NAME} via RPM...${NC}"
     fi
+    cleanup_legacy_vet_symlink
     if command -v dnf >/dev/null 2>&1; then
       if sudo dnf install -y "$RPM_FILE"; then
         installed=true
