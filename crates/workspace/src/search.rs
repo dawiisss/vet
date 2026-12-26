@@ -279,7 +279,7 @@ fn search_file(ctx: &mut WalkCtx<'_>, path: &Path) {
     if !file_matches.is_empty() {
         let rel_path = path
             .strip_prefix(ctx.root)
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| path.display().to_string());
         ctx.groups.push(FileSearchGroup {
             rel_path,

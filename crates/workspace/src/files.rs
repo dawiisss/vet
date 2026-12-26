@@ -143,7 +143,7 @@ pub fn list_directory(
 
         let rel_path = path
             .strip_prefix(&canon_root)
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_else(|_| name.clone());
 
         entries.push(WorkspaceEntry {
@@ -178,7 +178,7 @@ pub fn list_directory(
 
     let rel_dir = canon_dir
         .strip_prefix(&canon_root)
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_default();
 
     Ok(DirectoryListing {
@@ -222,7 +222,7 @@ pub fn preview_file(root: &Path, path: &Path, max_bytes: usize) -> Result<FilePr
 
     let rel_path = canon_path
         .strip_prefix(&canon_root)
-        .map(|p| p.to_string_lossy().into_owned())
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| canon_path.display().to_string());
     let sensitive = is_sensitive_path(&canon_path);
 
