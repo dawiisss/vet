@@ -323,8 +323,12 @@ pub fn expand_tilde(path: &str, home: &Path) -> String {
     if path == "~" {
         return home.display().to_string();
     }
-    if let Some(rest) = path.strip_prefix("~/") {
-        return home.join(rest).display().to_string();
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        let mut out = home.to_path_buf();
+        for seg in rest.split(['/', '\\']).filter(|s| !s.is_empty()) {
+            out.push(seg);
+        }
+        return out.display().to_string();
     }
     path.to_owned()
 }
