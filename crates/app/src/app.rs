@@ -47,9 +47,11 @@ use std::{
     },
     time::{Duration, SystemTime},
 };
+#[cfg(target_os = "linux")]
+use vet_core::APP_ID;
 use vet_core::{
-    APP_ID, ActivityState, Command, DocumentId, FocusContext, HibernationPolicy, KeyMap, KeyStroke,
-    PaneId, PaneKind, Recents, Revision, SessionId, SplitDirection, SplitNode, TabId, TabState,
+    ActivityState, Command, DocumentId, FocusContext, HibernationPolicy, KeyMap, KeyStroke, PaneId,
+    PaneKind, Recents, Revision, SessionId, SplitDirection, SplitNode, TabId, TabState,
     ThemePalette, TransferId, TransferScope, WINDOW_TITLE, WindowId, Workspace,
 };
 use vet_editor::{Document, MAX_FILE_BYTES, Position, write_save};
