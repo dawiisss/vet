@@ -10789,6 +10789,7 @@ mod tests {
             assert!(ok, "git {args:?} failed");
         };
         run_git(&["init", "-b", "main"]);
+        run_git(&["config", "core.autocrlf", "false"]);
         run_git(&["config", "user.name", "Vet"]);
         run_git(&["config", "user.email", "vet@local"]);
         fs::write(repo.join("a.txt"), "orig a\n").unwrap();

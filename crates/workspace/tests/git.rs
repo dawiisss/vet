@@ -27,6 +27,7 @@ fn init_repo_with_bare_remote(base: &Path) -> (std::path::PathBuf, std::path::Pa
 
     git(&bare, &["init", "--bare", "-b", "main"]);
     git(&local, &["init", "-b", "main"]);
+    git(&local, &["config", "core.autocrlf", "false"]);
     git(&local, &["config", "user.name", "Vet Test"]);
     git(&local, &["config", "user.email", "test@vet.local"]);
     git(&local, &["remote", "add", "origin", bare.to_str().unwrap()]);

@@ -319,7 +319,7 @@ fn walk_dir(root: &Path, dir: &Path, depth: usize, out: &mut Vec<String>) {
         } else if meta.is_file()
             && let Ok(rel) = path.strip_prefix(root)
         {
-            out.push(rel.to_string_lossy().into_owned());
+            out.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
 }
