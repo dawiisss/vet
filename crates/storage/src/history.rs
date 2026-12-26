@@ -640,6 +640,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+#[cfg_attr(not(unix), allow(unused_variables))]
 fn restrict_private_file(path: &Path) {
     #[cfg(unix)]
     {
