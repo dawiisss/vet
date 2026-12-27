@@ -2,6 +2,40 @@
 
 All notable changes to this project will be documented in this file.
 
+## [2.1.0] - 2026-12-27
+
+### Added
+
+- Press `Ctrl+Shift+O` or choose **Tabs & panes** to search the current window by tab name, tab or pane number, filename, directory or shell. The switcher lists recently used tabs first and focuses the selected split directly.
+- The switcher marks unsaved editors and live terminals. On Linux it also shows searchable foreground job names when available. Generic terminal titles include the working folder to distinguish similar shells.
+- Quick Open (`Ctrl+P`) now follows the focused local editor or terminal. It shows the search folder and uses the enclosing Git repository, the nearest recognized project manifest or the current folder, in that order.
+- Navigate palette results with the mouse wheel, **Prev** and **Next**, `Page Up` and `Page Down`, or `Home` and `End`. Use **Clear** or `Ctrl+U` to reset the query.
+- Install or update Vet on Linux with `install.sh` and on Windows with `install.ps1`. The README now covers installation, updates, configuration and keyboard shortcuts.
+
+### Changed
+
+- The top tab bar groups tabs when space runs out. Arrows switch groups while the active tab and new tab button stay visible.
+- Quick Open shows filenames separately from their folders. The palette displays the visible range, total matches and the current Enter action. The Find bar distinguishes plain text from regular expressions and shows navigation shortcuts when space allows.
+- The Workspace sidebar shows the current folder path, uses clearer labels for shell navigation, hidden files and previews, and leaves more room for the terminal in narrow windows.
+- Workspace folders now navigate in sync with the active terminal tab. Changing directories or switching terminal tabs and splits updates the Workspace sidebar automatically (using `/proc` on Linux and OSC 7 / OSC 9;9), while opening a folder or clicking **Up** navigates both the sidebar (including parent folders above the starting directory) and an idle local shell.
+- Increased secondary text contrast and made the Settings header, theme grid, color fields and keybindings adapt to smaller windows.
+
+### Fixed
+
+- Quick Open keeps recent files distinct across projects, opens each result relative to the folder it scanned and ignores late results from previous searches.
+- Corrected a SHA-256 calculation error that could cause the updater to reject valid downloads. The updater and SSH client now share one implementation.
+- Removed the 12-result cutoff in the command palette and Quick Open. The selection stays visible across pages, and pressing Enter with no matches keeps the search open.
+- Fixed a crash when fuzzy matching Unicode characters that expand into multiple characters when lowercased.
+- Added **Show more** so files and folders beyond the first 80 entries are accessible in the Workspace sidebar.
+- Kept window controls, palette actions and the Settings **Reload** and **Close** buttons within reach at window sizes down to 400 × 300.
+- Fixed Linux package upgrades blocked by the unowned `/usr/bin/vet` symlink left by the 1.x Electron installer.
+
+### Maintenance
+
+- Consolidated prompt editing and rendering, tab controls, history previews, pane menus, terminal and editor text layout, and SSH process discovery.
+- Settings, sessions and collections now use the same atomic save routine. Save errors identify the affected path.
+- Added regression tests for update checksums, prompt editing, history ordering, Unicode search, palette navigation, tab selection and overflow, large workspace folders, OSC 7 / OSC 9;9 directory reporting, and two-way workspace/terminal folder navigation.
+
 ## [2.0.0] - 2026-12-26
 
 ### Added
@@ -10,10 +44,12 @@ All notable changes to this project will be documented in this file.
 - **Linux and Windows 10/11 support**: Native Wayland/X11 + Unix PTY support on Linux and Win32/DX12 + ConPTY, DPAPI keyring, CIM/netstat metrics & listening ports, loopback `SSH_ASKPASS`, and `scripts/package_windows.ps1` on Windows.
 - **Full workspace feature set**: Multi-window/tab/recursive split terminal (Top/Left/Right tab bars, drag-and-drop detaching, right-click context menus, terminal hibernation, Sixel, `Ctrl+Click` links), 52-language native code editor with inline Tab completion and native diff viewer, 20 color themes + JSON5 hot-reloading settings, unified Command Palette and Quick Open, and all 12 sidebar panels (Workspace, Search, Git, Profiles, Scripts, Docker, Listening Ports, System Monitor, Snippets, Clipboard, SSH/SFTP, and History).
 - **CI and Release automation**: Added Linux + Windows GitHub Actions build, test, and packaging workflows (`.github/workflows/ci.yml`, `.github/workflows/release.yml`).
+- Added Linux packaging support for Arch Linux pacman packages (`.pkg.tar.zst`) and AppImage.
 
 ### Changed
 
-- Moved the previous Electron implementation into `legacy-electron/` with dedicated opt-in workflows (`electron-ci.yml`, `electron-release.yml`).
+- Moved the previous Electron implementation into `legacy-electron/`, retained its dedicated CI workflow (`electron-ci.yml`) and removed its release workflow.
+- Quick Open and workspace views use forward slashes for relative paths on Windows. Home directory expansion uses native path separators.
 - Retired the embedded browser in the native Rust build; external links open in the system browser.
 
 ### Legacy Electron Notes (moved to `legacy-electron/`)

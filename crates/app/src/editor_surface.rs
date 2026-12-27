@@ -2,6 +2,7 @@ use crate::{
     app::{EditorPane, Message},
     chrome_ui::ContextMenuKind,
     theme_ui::to_iced,
+    ui_style::glyph,
 };
 use iced::{
     Color, Event, Font, Length, Point, Rectangle, Renderer, Size, Theme,
@@ -11,7 +12,7 @@ use iced::{
         text::{self, Paragraph as _, Renderer as _},
         widget::Tree,
     },
-    alignment, mouse, window,
+    mouse, window,
 };
 use vet_core::{DocumentId, PaneId, ThemePalette, WindowId};
 use vet_editor::{Position, TokenKind, highlight_line, visual_col_to_byte};
@@ -29,20 +30,6 @@ pub struct EditorSurface<'a> {
 const PAD_X: f32 = 10.0;
 const PAD_Y: f32 = 8.0;
 const GUTTER_GAP: f32 = 12.0;
-
-fn glyph<T>(content: T, font: Font, size: f32, height: f32) -> text::Text<T> {
-    text::Text {
-        content,
-        font,
-        size: size.into(),
-        bounds: Size::new(f32::INFINITY, height),
-        align_x: text::Alignment::Left,
-        align_y: alignment::Vertical::Top,
-        line_height: text::LineHeight::Absolute(height.into()),
-        shaping: text::Shaping::Auto,
-        wrapping: text::Wrapping::None,
-    }
-}
 
 fn token_color(palette: &ThemePalette, kind: TokenKind) -> Color {
     match kind {

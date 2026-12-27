@@ -1,9 +1,8 @@
 use crate::json5;
 use std::{
     collections::{BTreeMap, hash_map::DefaultHasher},
-    fs::{self, OpenOptions},
+    fs,
     hash::{Hash, Hasher},
-    io::Write,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -728,28 +727,8 @@ impl SettingsStore {
 
     /// Persist settings atomically (`tmp` + `rename`) with private permissions on Unix.
     pub fn save(&mut self, settings: &AppSettings) -> Result<(), String> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|e| format!("create config dir {}: {e}", parent.display()))?;
-        }
         let body = settings.to_json5_string();
-        let tmp = self.path.with_extension("json5.tmp");
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts
-            .open(&tmp)
-            .map_err(|e| format!("open {}: {e}", tmp.display()))?;
-        file.write_all(body.as_bytes())
-            .and_then(|()| file.sync_data())
-            .map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        drop(file);
-        fs::rename(&tmp, &self.path)
-            .map_err(|e| format!("rename to {}: {e}", self.path.display()))?;
+        crate::atomic_write_private(&self.path, body.as_bytes(), "json5.tmp")?;
 
         let meta = fs::metadata(&self.path).ok();
         self.current = settings.clone();

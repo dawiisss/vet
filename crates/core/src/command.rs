@@ -178,6 +178,7 @@ pub enum Command {
     ToggleSettings,
     TogglePaletteCommands,
     TogglePaletteFiles,
+    TogglePaletteTabs,
     ToggleSidebar,
     ToggleFullscreen,
     CycleTabBarPosition,
@@ -341,6 +342,11 @@ pub const COMMAND_SPECS: &[CommandSpec] = &[
     CommandSpec {
         id: "command-palette:file-search",
         label: "Quick Open File (Fuzzy Search)",
+        category: "Palette",
+    },
+    CommandSpec {
+        id: "command-palette:tabs",
+        label: "Switch Tabs and Panes",
         category: "Palette",
     },
     CommandSpec {
@@ -584,6 +590,7 @@ impl Command {
             "settings:toggle" => Self::ToggleSettings,
             "command-palette:toggle" => Self::TogglePaletteCommands,
             "command-palette:file-search" => Self::TogglePaletteFiles,
+            "command-palette:tabs" => Self::TogglePaletteTabs,
             "sidebar:toggle" => Self::ToggleSidebar,
             "app:toggle-fullscreen" => Self::ToggleFullscreen,
             "tabs:cycle-position" => Self::CycleTabBarPosition,
@@ -640,6 +647,7 @@ impl Command {
             Self::ToggleSettings => "settings:toggle".into(),
             Self::TogglePaletteCommands => "command-palette:toggle".into(),
             Self::TogglePaletteFiles => "command-palette:file-search".into(),
+            Self::TogglePaletteTabs => "command-palette:tabs".into(),
             Self::ToggleSidebar => "sidebar:toggle".into(),
             Self::ToggleFullscreen => "app:toggle-fullscreen".into(),
             Self::CycleTabBarPosition => "tabs:cycle-position".into(),
@@ -787,6 +795,7 @@ impl KeyMap {
 const DEFAULT_BINDINGS: &[(&str, &str)] = &[
     ("ctrl+shift+p", "command-palette:toggle"),
     ("ctrl+p", "command-palette:file-search"),
+    ("ctrl+shift+o", "command-palette:tabs"),
     ("ctrl+,", "settings:toggle"),
     ("ctrl+b", "sidebar:toggle"),
     ("ctrl+shift+f", "app:toggle-fullscreen"),

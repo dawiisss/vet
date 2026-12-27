@@ -31,7 +31,7 @@ use vet_remote::{
     TrustDecision,
 };
 use vet_storage::{
-    AppSettings, ClipboardEntry, HistorySession, PreviewOpenMode, ScrollbackChunk, ShellProfile,
+    AppSettings, ClipboardEntry, HistorySession, PreviewOpenMode, ScrollbackPage, ShellProfile,
     SidebarPlacement, Snippet, TabBarPosition, WorkspaceSnapshot,
 };
 use vet_workspace::{
@@ -63,10 +63,27 @@ pub struct ContextMenuState {
 pub struct HistoryViewerState {
     pub session_id: String,
     pub title: String,
-    pub chunks: Vec<ScrollbackChunk>,
-    pub oldest_chunk_id: Option<i64>,
-    pub has_more: bool,
+    pub page: ScrollbackPage,
 }
+
+impl HistoryViewerState {
+    pub fn output(&self) -> String {
+        let text: String = self.page.chunks.iter().map(|c| c.text.as_str()).collect();
+        if text.trim().is_empty() {
+            "(no logged output)".to_owned()
+        } else {
+            text
+        }
+    }
+
+    pub fn prepend(&mut self, mut older: ScrollbackPage) {
+        older.chunks.append(&mut self.page.chunks);
+        older.oldest_chunk_id = older.oldest_chunk_id.or(self.page.oldest_chunk_id);
+        self.page = older;
+    }
+}
+
+pub const WORKSPACE_BATCH: usize = 80;
 
 #[derive(Clone, Debug)]
 pub struct WorkspaceBrowserState {
@@ -74,8 +91,10 @@ pub struct WorkspaceBrowserState {
     pub current: PathBuf,
     pub rel_dir: String,
     pub entries: Vec<WorkspaceEntry>,
+    pub visible_entries: usize,
     pub show_hidden: bool,
     pub truncated: bool,
+    pub loaded: bool,
     pub error: Option<String>,
     pub preview: Option<FilePreview>,
 }
@@ -87,8 +106,10 @@ impl WorkspaceBrowserState {
             root,
             rel_dir: String::new(),
             entries: Vec::new(),
+            visible_entries: WORKSPACE_BATCH,
             show_hidden: false,
             truncated: false,
+            loaded: false,
             error: None,
             preview: None,
         }
@@ -299,8 +320,19 @@ fn single_line_preview(raw: &str, max_chars: usize) -> String {
     }
 }
 
-pub fn view_title_bar<'a>(win: WindowId, palette: &'a ThemePalette) -> Element<'a, Message> {
+pub fn view_title_bar<'a>(
+    win: WindowId,
+    palette: &'a ThemePalette,
+    width: f32,
+) -> Element<'a, Message> {
     let p = *palette;
+    let compact = width < 640.0;
+    let button_width = if compact { 32.0 } else { 40.0 };
+    let search_width = if compact {
+        (width - 276.0).clamp(106.0, 230.0)
+    } else {
+        (width - 480.0).clamp(270.0, 340.0)
+    };
     let mantle = to_iced(p.mantle());
     let crust = to_iced(p.crust());
     let surface = to_iced(p.surface());
@@ -314,12 +346,12 @@ pub fn view_title_bar<'a>(win: WindowId, palette: &'a ThemePalette) -> Element<'
         |kind: IconKind, subtle: bool, is_close: bool, tip: &'static str, msg: Message| {
             let base_color = if subtle { muted } else { fg };
             let btn = button(
-                container(icon_themed(kind, 14.0))
+                container(icon_themed(kind, 16.0))
                     .width(Fill)
                     .height(Fill)
                     .center(Fill),
             )
-            .width(Length::Fixed(40.0))
+            .width(Length::Fixed(button_width))
             .height(Length::Fixed(31.0))
             .padding(0)
             .style(move |_, status| {
@@ -355,7 +387,7 @@ pub fn view_title_bar<'a>(win: WindowId, palette: &'a ThemePalette) -> Element<'
             container(
                 row![
                     app_icon(17.0),
-                    text("Vet").size(12).color(fg),
+                    text("Vet").size(14).color(fg),
                     space::horizontal(),
                 ]
                 .spacing(7)
@@ -375,7 +407,7 @@ pub fn view_title_bar<'a>(win: WindowId, palette: &'a ThemePalette) -> Element<'
     let kbd_hint = container(
         text("Ctrl+Shift+P")
             .font(Font::MONOSPACE)
-            .size(9)
+            .size(10)
             .color(muted)
             .wrapping(iced::advanced::text::Wrapping::None),
     )
@@ -394,13 +426,19 @@ pub fn view_title_bar<'a>(win: WindowId, palette: &'a ThemePalette) -> Element<'
         button(
             container(
                 row![
-                    icon(IconKind::Search, 12.0, muted),
-                    text("Search commands & files…")
-                        .size(11)
-                        .color(muted)
-                        .wrapping(iced::advanced::text::Wrapping::None),
+                    icon(IconKind::Search, 14.0, muted),
+                    text(if compact {
+                        "Search…"
+                    } else if width < 800.0 {
+                        "Commands & files"
+                    } else {
+                        "Search commands & files…"
+                    })
+                    .size(12)
+                    .color(muted)
+                    .wrapping(iced::advanced::text::Wrapping::None),
                     space::horizontal(),
-                    kbd_hint,
+                    (!compact).then_some(kbd_hint),
                 ]
                 .spacing(7)
                 .align_y(iced::Center),
@@ -409,8 +447,8 @@ pub fn view_title_bar<'a>(win: WindowId, palette: &'a ThemePalette) -> Element<'
             .height(Fill)
             .align_y(iced::Center),
         )
-        .width(Length::Fixed(310.0))
-        .height(Length::Fixed(24.0))
+        .width(Length::Fixed(search_width))
+        .height(Length::Fixed(26.0))
         .padding([0, 8])
         .style(move |_, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
@@ -488,7 +526,11 @@ pub fn view_title_bar<'a>(win: WindowId, palette: &'a ThemePalette) -> Element<'
         ]
         .align_y(iced::Center),
     )
-    .width(Length::FillPortion(1))
+    .width(if width < 750.0 {
+        Length::Fixed(button_width * 6.0)
+    } else {
+        Length::Fill
+    })
     .height(Fill);
 
     let bar = container(row![left_group, search_pill, right_group].align_y(iced::Center))
@@ -622,28 +664,34 @@ pub fn view_sidebar<'a>(
     let can_down = active_pos.is_some_and(|i| i + 1 < visible_panels.len());
 
     let mut header_row = row![
-        icon(IconKind::for_panel(active_panel), 14.0, accent),
-        text(title).size(12).color(fg),
-        space::horizontal(),
+        (sidebar_width >= 255.0).then(|| icon(IconKind::for_panel(active_panel), 16.0, accent)),
+        container(
+            text(title)
+                .size(13)
+                .color(fg)
+                .wrapping(iced::advanced::text::Wrapping::None)
+        )
+        .width(Fill)
+        .clip(true),
     ]
-    .spacing(6)
+    .spacing(2)
     .align_y(iced::Center);
-    if can_up {
+    if can_up && sidebar_width >= 250.0 {
         header_row = header_row.push(styled_tooltip(
-            button(text("↑").size(10))
+            button(text("↑").size(13))
                 .style(ghost_btn(p))
-                .padding([2, 5])
+                .padding([4, 6])
                 .on_press(Message::MoveSidebarPanel(active_panel.to_owned(), -1)),
             "Move panel up",
             TooltipPosition::Bottom,
             p,
         ));
     }
-    if can_down {
+    if can_down && sidebar_width >= 250.0 {
         header_row = header_row.push(styled_tooltip(
-            button(text("↓").size(10))
+            button(text("↓").size(13))
                 .style(ghost_btn(p))
-                .padding([2, 5])
+                .padding([4, 6])
                 .on_press(Message::MoveSidebarPanel(active_panel.to_owned(), 1)),
             "Move panel down",
             TooltipPosition::Bottom,
@@ -652,9 +700,9 @@ pub fn view_sidebar<'a>(
     }
     header_row = header_row
         .push(styled_tooltip(
-            button(text(place_icon).size(11))
+            button(text(place_icon).size(14))
                 .style(ghost_btn(p))
-                .padding([2, 5])
+                .padding([4, 6])
                 .on_press(Message::ToggleSidebarPlacement),
             place_tip,
             TooltipPosition::Bottom,
@@ -663,7 +711,7 @@ pub fn view_sidebar<'a>(
         .push(styled_tooltip(
             button(text("×").size(13))
                 .style(ghost_btn(p))
-                .padding([1, 5])
+                .padding([4, 6])
                 .on_press(Message::ToggleSidebar),
             "Close sidebar (Ctrl+B)",
             TooltipPosition::Bottom,
@@ -774,41 +822,65 @@ pub fn view_sidebar<'a>(
     let panel_body: Element<'_, Message> = match active_panel {
         "workspace" => {
             let b = data.browser;
-            let mut nav = row![].spacing(4).align_y(iced::Center);
-            if !b.rel_dir.is_empty() {
-                nav = nav.push(
-                    button(text("↑ Up").size(10))
+            let compact = sidebar_width < 265.0;
+            let mut nav = row![].spacing(5).align_y(iced::Center);
+            if b.current.parent().is_some() {
+                nav = nav.push(styled_tooltip(
+                    button(text("Up").size(12))
                         .style(secondary_btn(p))
-                        .padding([2, 6])
+                        .padding([5, 8])
                         .on_press(Message::WorkspaceGoUp(win)),
-                );
+                    "Go to parent folder",
+                    TooltipPosition::Bottom,
+                    p,
+                ));
             }
-            nav = nav.push(
-                button(text("CWD").size(10))
+            nav = nav.push(styled_tooltip(
+                button(text("Shell folder").size(12))
                     .style(secondary_btn(p))
-                    .padding([2, 6])
+                    .padding([5, 8])
                     .on_press(Message::WorkspaceFollowCwd(win)),
+                "Sync to the active terminal’s working directory",
+                TooltipPosition::Bottom,
+                p,
+            ));
+            nav = nav.push(styled_tooltip(
+                button(
+                    text(if b.show_hidden {
+                        "Hide dotfiles"
+                    } else {
+                        "Show dotfiles"
+                    })
+                    .size(12),
+                )
+                .style(chip_btn(p, b.show_hidden))
+                .padding([5, 8])
+                .on_press(Message::WorkspaceToggleHidden(win)),
+                "Toggle hidden files and folders",
+                TooltipPosition::Bottom,
+                p,
+            ));
+            let path = crate::app::display_home_path(&b.current);
+            let max_chars = ((sidebar_width - 78.0) / 7.5) as usize;
+            let display =
+                if let Some((i, _)) = path.char_indices().rev().nth(max_chars.saturating_sub(2)) {
+                    format!("…{}", &path[i..])
+                } else {
+                    path.clone()
+                };
+            let location = styled_tooltip(
+                text(display).font(Font::MONOSPACE).size(12).color(muted),
+                path,
+                TooltipPosition::Bottom,
+                p,
             );
-            nav = nav.push(
-                button(text(if b.show_hidden { ".on" } else { ".off" }).size(10))
-                    .style(chip_btn(p, b.show_hidden))
-                    .padding([2, 6])
-                    .on_press(Message::WorkspaceToggleHidden(win)),
-            );
-            let crumb = if b.rel_dir.is_empty() {
-                "/".to_owned()
-            } else {
-                format!("/{}", b.rel_dir)
-            };
             let mut col = column![
-                nav,
-                text(single_line_preview(&crumb, 30))
-                    .font(Font::MONOSPACE)
-                    .size(10)
-                    .color(muted),
+                container(column![nav.wrap().vertical_spacing(4), location].spacing(9))
+                    .width(Fill)
+                    .padding([6, 4]),
             ]
-            .spacing(4)
-            .padding([8, 8]);
+            .spacing(2)
+            .padding([6, 8]);
             if let Some(remote_host) = &data.connections.active_sftp_host {
                 col = col.push(
                     button(
@@ -875,58 +947,90 @@ pub fn view_sidebar<'a>(
             } else if b.entries.is_empty() {
                 col = col.push(text("Empty directory").size(11).color(muted));
             } else {
-                for entry in b.entries.iter().take(80) {
-                    if entry.is_dir {
-                        col = col.push(
-                            button(
-                                text(format!("▸ {}/", entry.name))
-                                    .font(Font::MONOSPACE)
-                                    .size(11)
-                                    .color(accent),
-                            )
-                            .style(list_row_btn(p, false))
-                            .width(Fill)
-                            .padding([2, 4])
-                            .on_press(Message::WorkspaceEnterDir(win, entry.path.clone())),
-                        );
+                for entry in b.entries.iter().take(b.visible_entries) {
+                    let limit = if entry.is_dir {
+                        max_chars.saturating_sub(3)
                     } else {
-                        let label = if entry.sensitive {
-                            format!("⚠ {}", entry.name)
+                        max_chars.saturating_sub(9)
+                    };
+                    let name = single_line_preview(&entry.name, limit.max(6));
+                    let title = text(name)
+                        .font(Font::MONOSPACE)
+                        .size(12)
+                        .color(if entry.sensitive {
+                            warn
+                        } else if entry.is_dir {
+                            accent
                         } else {
-                            entry.name.clone()
-                        };
-                        col = col.push(
-                            row![
-                                button(
-                                    text(single_line_preview(&label, 20))
-                                        .font(Font::MONOSPACE)
-                                        .size(11)
-                                        .color(if entry.sensitive { warn } else { fg })
-                                )
-                                .style(list_row_btn(p, false))
-                                .width(Fill)
-                                .padding([2, 4])
-                                .on_press(
-                                    Message::OpenWorkspaceFile(
-                                        win,
-                                        entry.path.to_string_lossy().into_owned(),
-                                    )
-                                ),
-                                button(text("Pre").size(9).color(muted))
-                                    .style(list_row_btn(p, false))
-                                    .padding([2, 4])
-                                    .on_press(Message::WorkspacePreviewFile(
-                                        win,
-                                        entry.path.clone(),
-                                    )),
-                            ]
-                            .spacing(2)
-                            .align_y(iced::Center),
-                        );
+                            fg
+                        })
+                        .wrapping(iced::advanced::text::Wrapping::None);
+                    let mut line = row![]
+                        .spacing(7)
+                        .align_y(iced::Center)
+                        .width(Fill)
+                        .clip(true);
+                    if entry.is_dir {
+                        line = line.push(icon(IconKind::Workspace, 15.0, accent));
+                    } else if entry.sensitive {
+                        line = line.push(text("⚠").size(12).color(warn));
                     }
+                    let action = if entry.is_dir {
+                        Message::WorkspaceEnterDir(win, entry.path.clone())
+                    } else {
+                        Message::OpenWorkspaceFile(win, entry.path.to_string_lossy().into_owned())
+                    };
+                    let open = button(line.push(title))
+                        .style(list_row_btn(p, false))
+                        .width(Fill)
+                        .padding([6, 4])
+                        .on_press(action);
+                    let mut file_row = row![styled_tooltip(
+                        open,
+                        entry.name.clone(),
+                        TooltipPosition::Bottom,
+                        p
+                    )]
+                    .spacing(3)
+                    .align_y(iced::Center);
+                    if !entry.is_dir {
+                        let preview: Element<'_, Message> = if compact {
+                            icon(IconKind::Search, 14.0, muted)
+                        } else {
+                            text("Preview").size(11).color(muted).into()
+                        };
+                        file_row = file_row.push(styled_tooltip(
+                            button(preview)
+                                .style(ghost_btn(p))
+                                .padding([5, 6])
+                                .on_press(Message::WorkspacePreviewFile(win, entry.path.clone())),
+                            "Preview file",
+                            TooltipPosition::Bottom,
+                            p,
+                        ));
+                    }
+                    col = col.push(file_row.width(Fill));
                 }
-                if b.truncated {
-                    col = col.push(text("Showing first entries…").size(10).color(muted));
+                if b.visible_entries < b.entries.len() {
+                    col = col.push(
+                        button(
+                            text(format!(
+                                "Show more ({} of {})",
+                                b.visible_entries,
+                                b.entries.len()
+                            ))
+                            .size(12),
+                        )
+                        .style(secondary_btn(p))
+                        .padding([6, 8])
+                        .on_press(Message::WorkspaceShowMore(win)),
+                    );
+                } else if b.truncated {
+                    col = col.push(
+                        text(format!("Showing the first {} entries", b.entries.len()))
+                            .size(11)
+                            .color(muted),
+                    );
                 }
             }
             styled_scroll(col, p).height(Fill).into()
@@ -1744,7 +1848,7 @@ pub fn view_sidebar<'a>(
                     .spacing(4)
                     .align_y(iced::Center),
                 );
-                if viewer.has_more {
+                if viewer.page.has_more {
                     col = col.push(
                         button(text("Load Older Scrollback").size(10))
                             .padding([3, 8])
@@ -1752,29 +1856,24 @@ pub fn view_sidebar<'a>(
                             .on_press(Message::LoadOlderScrollback(win)),
                     );
                 }
-                let combined: String = viewer
-                    .chunks
-                    .iter()
-                    .map(|c| c.text.as_str())
-                    .collect::<String>();
-                let shown = if combined.trim().is_empty() {
-                    "(no logged output)".to_owned()
-                } else {
-                    combined
-                };
                 col = col.push(
-                    container(text(shown).font(Font::MONOSPACE).size(10).color(fg))
-                        .width(Fill)
-                        .padding(6)
-                        .style(move |_| container::Style {
-                            background: Some(crust.into()),
-                            border: iced::Border {
-                                color: border,
-                                width: 1.0,
-                                radius: 4.0.into(),
-                            },
-                            ..Default::default()
-                        }),
+                    container(
+                        text(viewer.output())
+                            .font(Font::MONOSPACE)
+                            .size(10)
+                            .color(fg),
+                    )
+                    .width(Fill)
+                    .padding(6)
+                    .style(move |_| container::Style {
+                        background: Some(crust.into()),
+                        border: iced::Border {
+                            color: border,
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..Default::default()
+                    }),
                 );
             } else {
                 if !data.history_query.is_empty() {
@@ -3791,7 +3890,7 @@ pub fn view_context_menu<'a>(
                 ));
             approx_height += 116.0;
         }
-        ContextMenuKind::Terminal { pane, session } => {
+        ContextMenuKind::Terminal { session, .. } => {
             items = items
                 .push(item_btn(
                     "Copy",
@@ -3820,64 +3919,10 @@ pub fn view_context_menu<'a>(
                     None,
                     false,
                     Message::ContextClearTerminal(win, session),
-                ))
-                .push(sep())
-                .push(item_btn(
-                    "Split Horizontal",
-                    Some("Ctrl+Shift+H"),
-                    None,
-                    false,
-                    Message::SplitPane {
-                        window: win,
-                        target: pane,
-                        direction: SplitDirection::Horizontal,
-                    },
-                ))
-                .push(item_btn(
-                    "Split Vertical",
-                    Some("Ctrl+Shift+K"),
-                    None,
-                    false,
-                    Message::SplitPane {
-                        window: win,
-                        target: pane,
-                        direction: SplitDirection::Vertical,
-                    },
                 ));
-            approx_height += 192.0;
-            if can_extract {
-                items = items.push(item_btn(
-                    "Extract to Tab",
-                    Some("Ctrl+Shift+X"),
-                    None,
-                    false,
-                    Message::ExtractPane(win, pane),
-                ));
-                approx_height += 30.0;
-            }
-            items = items
-                .push(item_btn(
-                    "Detach Pane",
-                    Some("Ctrl+Shift+D"),
-                    None,
-                    false,
-                    Message::Detach {
-                        window: win,
-                        scope: TransferScope::Pane(pane),
-                        staged: false,
-                    },
-                ))
-                .push(sep())
-                .push(item_btn(
-                    "Close Pane",
-                    None,
-                    None,
-                    true,
-                    Message::ClosePane(win, pane),
-                ));
-            approx_height += 68.0;
+            approx_height += 120.0;
         }
-        ContextMenuKind::Editor { pane, doc } => {
+        ContextMenuKind::Editor { doc, .. } => {
             items = items
                 .push(item_btn(
                     "Save File",
@@ -3906,62 +3951,8 @@ pub fn view_context_menu<'a>(
                     None,
                     false,
                     Message::ReplacePrompt(win),
-                ))
-                .push(sep())
-                .push(item_btn(
-                    "Split Horizontal",
-                    None,
-                    None,
-                    false,
-                    Message::SplitPane {
-                        window: win,
-                        target: pane,
-                        direction: SplitDirection::Horizontal,
-                    },
-                ))
-                .push(item_btn(
-                    "Split Vertical",
-                    None,
-                    None,
-                    false,
-                    Message::SplitPane {
-                        window: win,
-                        target: pane,
-                        direction: SplitDirection::Vertical,
-                    },
                 ));
-            approx_height += 192.0;
-            if can_extract {
-                items = items.push(item_btn(
-                    "Extract to Tab",
-                    None,
-                    None,
-                    false,
-                    Message::ExtractPane(win, pane),
-                ));
-                approx_height += 30.0;
-            }
-            items = items
-                .push(item_btn(
-                    "Detach Pane",
-                    None,
-                    None,
-                    false,
-                    Message::Detach {
-                        window: win,
-                        scope: TransferScope::Pane(pane),
-                        staged: false,
-                    },
-                ))
-                .push(sep())
-                .push(item_btn(
-                    "Close Pane",
-                    None,
-                    None,
-                    true,
-                    Message::ClosePane(win, pane),
-                ));
-            approx_height += 68.0;
+            approx_height += 120.0;
         }
         ContextMenuKind::Sidebar => {
             items = items
@@ -3990,6 +3981,67 @@ pub fn view_context_menu<'a>(
                 ));
             approx_height += 116.0;
         }
+    }
+
+    if let ContextMenuKind::Terminal { pane, .. } | ContextMenuKind::Editor { pane, .. } = menu.kind
+    {
+        let terminal = matches!(menu.kind, ContextMenuKind::Terminal { .. });
+        items = items
+            .push(sep())
+            .push(item_btn(
+                "Split Horizontal",
+                terminal.then_some("Ctrl+Shift+H"),
+                None,
+                false,
+                Message::SplitPane {
+                    window: win,
+                    target: pane,
+                    direction: SplitDirection::Horizontal,
+                },
+            ))
+            .push(item_btn(
+                "Split Vertical",
+                terminal.then_some("Ctrl+Shift+K"),
+                None,
+                false,
+                Message::SplitPane {
+                    window: win,
+                    target: pane,
+                    direction: SplitDirection::Vertical,
+                },
+            ));
+        approx_height += 72.0;
+        if can_extract {
+            items = items.push(item_btn(
+                "Extract to Tab",
+                terminal.then_some("Ctrl+Shift+X"),
+                None,
+                false,
+                Message::ExtractPane(win, pane),
+            ));
+            approx_height += 30.0;
+        }
+        items = items
+            .push(item_btn(
+                "Detach Pane",
+                terminal.then_some("Ctrl+Shift+D"),
+                None,
+                false,
+                Message::Detach {
+                    window: win,
+                    scope: TransferScope::Pane(pane),
+                    staged: false,
+                },
+            ))
+            .push(sep())
+            .push(item_btn(
+                "Close Pane",
+                None,
+                None,
+                true,
+                Message::ClosePane(win, pane),
+            ));
+        approx_height += 68.0;
     }
 
     let menu_w = 232.0f32;

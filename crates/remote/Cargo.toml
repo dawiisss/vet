@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+vet-core = { path = "../core" }
 vet-storage = { path = "../storage" }
 
 [dev-dependencies]

@@ -15,7 +15,11 @@ use alacritty_terminal::{
         ansi::{Processor, Rgb},
     },
 };
-use std::{cell::RefCell, path::Path, rc::Rc};
+use std::{
+    cell::RefCell,
+    path::{Path, PathBuf},
+    rc::Rc,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size {
@@ -146,6 +150,10 @@ impl Screen {
 
     pub fn take_edit_requests(&mut self) -> Vec<OscEditRequest> {
         std::mem::take(&mut self.sixel.edit_requests)
+    }
+
+    pub fn take_reported_cwd(&mut self) -> Option<PathBuf> {
+        self.sixel.reported_cwd.take()
     }
 
     pub fn line_text(&self, line: Line) -> String {

@@ -56,7 +56,12 @@ fn signed_preview_update_verifies_ed25519_digest_rejects_bad_sig_downgrade_and_i
     let artifact_bytes: Vec<u8> = (0..(200 * 1024)).map(|i| ((i * 17) & 0xff) as u8).collect();
     let artifact_src = dir.path().join("vet-0.2.0-preview.1-linux-x86_64.tar.gz");
     fs::write(&artifact_src, &artifact_bytes).expect("write artifact");
-    let expected_sha = sha256_file_hex(&artifact_src).expect("sha256");
+    // Pin the fixture digest independently of both the file reader and the staging code.
+    let expected_sha = "d3a0d3a861ccda18d0ff89ddc7ff1206bb31775baf2f3f5e1afcafe6dbef83b5";
+    assert_eq!(
+        sha256_file_hex(&artifact_src).expect("sha256"),
+        expected_sha
+    );
 
     let manifest_text = format!(
         "channel={UPDATE_CHANNEL}\n\

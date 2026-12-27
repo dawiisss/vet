@@ -11,14 +11,16 @@ use crate::{
     drag::{DragTile, DropEdge, SplitDropTarget, SplitDropZone},
     editor_surface::EditorSurface,
     input,
+    navigation::{PaneEntry, PaneStatus, foreground_job, project_root},
     palette_ui::{
-        PaletteCatalog, PaletteItem, PaletteMode, PaletteState, scan_workspace_files, view_palette,
+        PaletteCatalog, PaletteItem, PaletteMode, PaletteMove, PaletteState, palette_page_size,
+        scan_workspace_files, view_palette,
     },
     surface::Surface,
     theme_ui::{CustomThemeDraft, SettingsTab, iced_theme, to_iced, view_settings},
     ui_style::{
         accent_pill_btn, danger_btn, ghost_btn, pill_badge, primary_btn, secondary_btn,
-        styled_tooltip, toggle_pill_btn,
+        styled_tooltip, tab_bar_btn, toggle_pill_btn,
     },
 };
 use iced::{
@@ -39,6 +41,7 @@ use iced::{
 };
 use std::{
     collections::{BTreeMap, VecDeque},
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
     sync::{
@@ -115,7 +118,6 @@ pub enum Message {
     WindowFocus(WindowId, bool),
     FocusPane(WindowId, PaneId),
     NewTab(WindowId),
-    #[cfg_attr(not(test), allow(dead_code))]
     SelectTab(WindowId, TabId),
     CloseTab(WindowId, TabId),
     MoveTab(WindowId, TabId, isize),
@@ -230,7 +232,10 @@ pub enum Message {
     // Command palette & unified command dispatch
     TogglePalette(WindowId, PaletteMode),
     PaletteClose(WindowId),
-    PaletteFilesScanned(WindowId, Vec<String>),
+    PaletteClear(WindowId),
+    PaletteMove(WindowId, PaletteMove),
+    Ignore,
+    PaletteFilesScanned(WindowId, u64, PathBuf, Vec<String>),
     PaletteExecute(WindowId, usize),
     // Batch 4: links, cursor blink, tab position, sidebar shell, help overlays
     ActivateLink(WindowId, LinkTarget),
@@ -265,6 +270,7 @@ pub enum Message {
     WorkspaceGoUp(WindowId),
     WorkspaceFollowCwd(WindowId),
     WorkspaceToggleHidden(WindowId),
+    WorkspaceShowMore(WindowId),
     WorkspacePreviewFile(WindowId, PathBuf),
     WorkspaceClosePreview(WindowId),
     WorkspaceSearchPrompt(WindowId),
@@ -461,6 +467,7 @@ pub struct TerminalPane {
     pub mouse: input::Pointer,
     pub launch: Launch,
     pub session: Option<Session>,
+    last_cwd: Option<PathBuf>,
     pub started: bool,
     pub notice: Option<String>,
     pub activity: ActivityState,
@@ -481,6 +488,7 @@ impl TerminalPane {
             notice: None,
             activity: ActivityState::Foreground,
             history_id: None,
+            last_cwd: None,
             hibernated_queue: VecDeque::new(),
             hibernated_bytes: 0,
         }
@@ -497,9 +505,45 @@ impl TerminalPane {
             notice: None,
             activity: ActivityState::Foreground,
             history_id: None,
+            last_cwd: None,
             hibernated_queue: VecDeque::new(),
             hibernated_bytes: 0,
         }
+    }
+
+    fn process_cwd(&self) -> Option<PathBuf> {
+        #[cfg(target_os = "linux")]
+        if let Some(pid) = self.session.as_ref().and_then(Session::pid) {
+            return fs::read_link(format!("/proc/{pid}/cwd")).ok();
+        }
+        None
+    }
+
+    fn navigation_title(&self, cwd: &Path, include_shell: bool) -> String {
+        let shell = Path::new(&self.launch.program)
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy();
+        let title = &self.screen.title;
+        if !title.is_empty() && !title.eq_ignore_ascii_case(&shell) {
+            return if include_shell {
+                format!("{title} · {shell}")
+            } else {
+                title.clone()
+            };
+        }
+        let folder = display_home_path(cwd);
+        // The parent disambiguates equally named subdirectories such as two src folders.
+        let short = Path::new(&folder)
+            .components()
+            .rev()
+            .take(2)
+            .collect::<Vec<_>>();
+        let label = short.into_iter().rev().collect::<PathBuf>();
+        if !include_shell && label == Path::new("~") {
+            return shell.into_owned();
+        }
+        format!("{} · {shell}", label.display())
     }
 
     pub fn needs_size(&self, size: Size) -> bool {
@@ -560,6 +604,9 @@ impl TerminalPane {
             if !reply.is_empty() {
                 self.send(reply);
             }
+        }
+        if let Some(cwd) = self.screen.take_reported_cwd().filter(|p| p.is_dir()) {
+            self.last_cwd = Some(cwd);
         }
         self.hibernated_bytes = 0;
     }
@@ -671,6 +718,54 @@ enum BottomBar {
     },
 }
 
+enum BarEdit<'a> {
+    Insert(&'a str),
+    Backspace,
+}
+
+impl BottomBar {
+    fn set_error(&mut self, value: Option<String>) {
+        match self {
+            Self::None | Self::SearchHistory { .. } | Self::WorkspaceSearch { .. } => {}
+            Self::Find { error, .. }
+            | Self::OpenFile { error, .. }
+            | Self::AddSnippet { error, .. }
+            | Self::SaveWorkspace { error, .. }
+            | Self::AddProfile { error, .. }
+            | Self::SshSecretPrompt { error, .. }
+            | Self::GitCommit { error, .. }
+            | Self::Replace { error, .. }
+            | Self::AddSshHost { error, .. }
+            | Self::SftpUpload { error, .. } => *error = value,
+        }
+    }
+
+    fn edit(&mut self, edit: BarEdit<'_>) {
+        let (input, limit): (&mut String, usize) = match self {
+            Self::None => return,
+            Self::SearchHistory { query } | Self::WorkspaceSearch { query } => (query, 256),
+            Self::OpenFile { input, .. } | Self::AddSnippet { input, .. } => (input, 1024),
+            Self::SaveWorkspace { input, .. } => (input, 64),
+            Self::AddProfile { input, .. } | Self::SshSecretPrompt { input, .. } => (input, 256),
+            Self::Find { query: input, .. }
+            | Self::GitCommit { message: input, .. }
+            | Self::Replace { input, .. }
+            | Self::AddSshHost { input, .. }
+            | Self::SftpUpload { input, .. } => (input, 512),
+        };
+        match edit {
+            BarEdit::Insert(content) => {
+                let remaining = limit.saturating_sub(input.chars().count());
+                input.extend(content.chars().filter(|c| !c.is_control()).take(remaining));
+            }
+            BarEdit::Backspace => {
+                input.pop();
+            }
+        }
+        self.set_error(None);
+    }
+}
+
 #[derive(Clone, Debug)]
 struct PendingOscEdit {
     path: PathBuf,
@@ -719,6 +814,8 @@ struct WindowUi {
     settings_tab: SettingsTab,
     custom_draft: CustomThemeDraft,
     palette: Option<PaletteState>,
+    scan_id: u64,
+    recent_tabs: VecDeque<TabId>,
     help_overlay: Option<HelpOverlay>,
     context_menu: Option<ContextMenuState>,
     cursor_pos: Point,
@@ -758,6 +855,8 @@ impl WindowUi {
             settings_tab: SettingsTab::Appearance,
             custom_draft: CustomThemeDraft::from_palette("custom-1", palette),
             palette: None,
+            scan_id: 0,
+            recent_tabs: VecDeque::new(),
             help_overlay: None,
             context_menu: None,
             cursor_pos: Point::ORIGIN,
@@ -796,7 +895,7 @@ fn file_meta_sig(path: &Path) -> FileSig {
     }
 }
 
-fn display_home_path(path: &Path) -> String {
+pub(crate) fn display_home_path(path: &Path) -> String {
     if let Some(home) = std::env::home_dir()
         && let Ok(rel) = path.strip_prefix(&home)
     {
@@ -1048,13 +1147,33 @@ impl App {
             init_tasks.push(schedule_blink_tick());
         }
         if sidebar_open {
-            app.refresh_workspace_browser(win);
+            app.sync_workspace_to_active_terminal(win);
+            if !app.windows_ui[&win].browser.loaded {
+                app.refresh_workspace_browser(win);
+            }
         }
         (app, Task::batch(init_tasks))
     }
 
-    fn active_window_cwd(&self, win: WindowId) -> PathBuf {
+    fn active_tab_terminal_id(&self, win: WindowId) -> Option<SessionId> {
         if let Some(PaneKind::Terminal(sid)) = self.focused_pane(win).map(|p| p.kind)
+            && self.terminals.contains_key(&sid)
+        {
+            return Some(sid);
+        }
+        let tab = self.workspace.window(win)?.active_tab()?;
+        for pane in tab.panes() {
+            if let PaneKind::Terminal(sid) = pane.kind
+                && self.terminals.contains_key(&sid)
+            {
+                return Some(sid);
+            }
+        }
+        None
+    }
+
+    fn active_window_cwd(&self, win: WindowId) -> PathBuf {
+        if let Some(sid) = self.active_tab_terminal_id(win)
             && let Some(term) = self.terminals.get(&sid)
         {
             return Self::live_terminal_cwd(term);
@@ -1071,6 +1190,80 @@ impl App {
         self.launch.cwd.clone()
     }
 
+    fn sync_workspace_to_active_terminal(&mut self, win: WindowId) {
+        let Some(sid) = self.active_tab_terminal_id(win) else {
+            return;
+        };
+        let Some(term) = self.terminals.get(&sid) else {
+            return;
+        };
+        let cwd = Self::live_terminal_cwd(term);
+        self.sync_workspace_to_cwd(win, cwd);
+    }
+
+    fn sync_workspace_to_cwd(&mut self, win: WindowId, cwd: PathBuf) {
+        if !cwd.is_dir() {
+            return;
+        }
+        let target = fs::canonicalize(&cwd).unwrap_or(cwd);
+        let (same_dir, loaded) = match self.windows_ui.get(&win) {
+            Some(ui) => {
+                let current = fs::canonicalize(&ui.browser.current)
+                    .unwrap_or_else(|_| ui.browser.current.clone());
+                (current == target, ui.browser.loaded)
+            }
+            None => return,
+        };
+        if same_dir && loaded {
+            return;
+        }
+        if !same_dir {
+            self.cancel_workspace_search(win);
+            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                ui.browser.root = target.clone();
+                ui.browser.current = target;
+                ui.browser.preview = None;
+                ui.search.outcome = None;
+            }
+        }
+        self.refresh_workspace_browser(win);
+    }
+
+    fn navigate_active_terminal_to_dir(&mut self, win: WindowId, target: &Path) {
+        let Some(sid) = self.active_tab_terminal_id(win) else {
+            return;
+        };
+        let default_program = self.launch.program.clone();
+        let Some(term) = self.terminals.get_mut(&sid) else {
+            return;
+        };
+        if term.session.is_none() || !is_interactive_local_shell(&term.launch, &default_program) {
+            return;
+        }
+        let current_cwd = Self::live_terminal_cwd(term);
+        let canon_current = fs::canonicalize(&current_cwd).unwrap_or(current_cwd);
+        let canon_target = fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+        if canon_current == canon_target {
+            return;
+        }
+        let in_alt_screen = term.screen.term.mode().contains(TermMode::ALT_SCREEN);
+        let has_foreground_job = term
+            .session
+            .as_ref()
+            .and_then(Session::pid)
+            .and_then(foreground_job)
+            .is_some();
+        if in_alt_screen || has_foreground_job {
+            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                ui.notice = Some("Opened folder in Workspace · active terminal is busy".to_owned());
+            }
+            return;
+        }
+        if let Some(cmd) = format_cd_command(&term.launch.program, &canon_target) {
+            term.send(cmd.into_bytes());
+        }
+    }
+
     fn refresh_workspace_browser(&mut self, win: WindowId) {
         let Some(ui) = self.windows_ui.get_mut(&win) else {
             return;
@@ -1083,8 +1276,10 @@ impl App {
                 ui.browser.root = listing.root;
                 ui.browser.current = listing.current;
                 ui.browser.rel_dir = listing.rel_dir;
+                ui.browser.visible_entries = crate::chrome_ui::WORKSPACE_BATCH;
                 ui.browser.entries = listing.entries;
                 ui.browser.truncated = listing.truncated;
+                ui.browser.loaded = true;
                 ui.browser.error = None;
             }
             Err(err) => {
@@ -1386,6 +1581,7 @@ impl App {
             self.terminals.remove(&sid);
         }
         self.reconcile_hibernation();
+        self.sync_workspace_to_active_terminal(win);
         self.autosave_window(win);
         if let Some(ui) = self.windows_ui.get_mut(&win) {
             ui.connections.notice = Some(format!("Launched SSH session for {}", host.name));
@@ -1844,6 +2040,7 @@ impl App {
             ui.sidebar_focused = false;
         }
         self.reconcile_hibernation();
+        self.sync_workspace_to_active_terminal(win);
         self.autosave_window(win);
     }
 
@@ -1961,6 +2158,16 @@ impl App {
     }
 
     fn reconcile_hibernation(&mut self) {
+        // Tab changes, splits, closes and transfers all reconcile foreground sessions.
+        for (&win, ui) in &mut self.windows_ui {
+            if let Some(active) = self.workspace.window(win).and_then(|w| w.active_tab)
+                && ui.recent_tabs.front() != Some(&active)
+            {
+                ui.recent_tabs.retain(|id| *id != active);
+                ui.recent_tabs.push_front(active);
+                ui.recent_tabs.truncate(64);
+            }
+        }
         let fg = self.workspace.foreground_sessions();
         for &sid in &fg {
             self.hibernation.touch(sid);
@@ -2095,14 +2302,10 @@ impl App {
     }
 
     fn live_terminal_cwd(term: &TerminalPane) -> PathBuf {
-        #[cfg(target_os = "linux")]
-        if let Some(pid) = term.session.as_ref().and_then(Session::pid)
-            && let Ok(path) = fs::read_link(format!("/proc/{pid}/cwd"))
-            && path.is_dir()
-        {
-            return path;
-        }
-        term.launch.cwd.clone()
+        term.process_cwd()
+            .or_else(|| term.last_cwd.clone())
+            .filter(|path| path.is_dir())
+            .unwrap_or_else(|| term.launch.cwd.clone())
     }
 
     fn named_workspace_names(&self) -> Vec<String> {
@@ -2352,6 +2555,7 @@ impl App {
         }
         self.cleanup_panes(old_panes);
         self.reconcile_hibernation();
+        self.sync_workspace_to_active_terminal(win);
         self.pending_recovery = None;
         self.session_store.autosave_paused = false;
         Ok(Task::batch(tasks))
@@ -2650,6 +2854,23 @@ impl App {
         }
     }
 
+    fn open_history_preview(
+        &mut self,
+        win: WindowId,
+        viewer: HistoryViewerState,
+        mode: PreviewOpenMode,
+    ) -> Task<Message> {
+        let output = viewer.output();
+        self.open_preview_with_mode(
+            win,
+            "History",
+            viewer.title,
+            output,
+            viewer.page.has_more,
+            mode,
+        )
+    }
+
     fn open_preview_with_mode(
         &mut self,
         win: WindowId,
@@ -2712,12 +2933,26 @@ impl App {
         } else {
             self.launch.cwd.join(candidate)
         };
-        let doc = Document::open(&resolved).map_err(|e| e.to_string())?;
+        self.open_local_file(win, &resolved)
+    }
+
+    fn open_local_file(
+        &mut self,
+        win: WindowId,
+        path: &Path,
+    ) -> Result<(DocumentId, Task<Message>), String> {
+        let doc = Document::open(path).map_err(|e| e.to_string())?;
         let doc_id = self.workspace.next_document_id();
         self.editors.insert(doc_id, EditorPane::new(doc));
         let mode = self.settings_store.current().editor_mode;
         match self.attach_existing_editor_with_mode(win, doc_id, None, mode) {
-            Ok(task) => Ok((doc_id, task)),
+            Ok(task) => {
+                if let Ok(full) = std::path::absolute(path) {
+                    self.recent_files
+                        .record(full.to_string_lossy().into_owned());
+                }
+                Ok((doc_id, task))
+            }
             Err(err) => {
                 self.editors.remove(&doc_id);
                 Err(err)
@@ -2756,126 +2991,26 @@ impl App {
         }
     }
 
-    fn insert_text(&mut self, win: WindowId, content: &str, is_paste: bool) {
-        let bar_active = self
-            .windows_ui
-            .get(&win)
-            .is_some_and(|u| !matches!(u.bar, BottomBar::None));
-        if bar_active {
-            let mut run_find = false;
-            let mut run_hist_search = false;
-            if let Some(ui) = self.windows_ui.get_mut(&win) {
-                match &mut ui.bar {
-                    BottomBar::Find { query, .. } => {
-                        query.extend(
-                            content
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(512usize.saturating_sub(query.chars().count())),
-                        );
-                        run_find = true;
-                    }
-                    BottomBar::OpenFile { input, error } => {
-                        input.extend(
-                            content
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(1024usize.saturating_sub(input.chars().count())),
-                        );
-                        *error = None;
-                    }
-                    BottomBar::SaveWorkspace { input, error } => {
-                        input.extend(
-                            content
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(64usize.saturating_sub(input.chars().count())),
-                        );
-                        *error = None;
-                    }
-                    BottomBar::AddProfile { input, error } => {
-                        input.extend(
-                            content
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(256usize.saturating_sub(input.chars().count())),
-                        );
-                        *error = None;
-                    }
-                    BottomBar::AddSnippet { input, error } => {
-                        input.extend(
-                            content
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(1024usize.saturating_sub(input.chars().count())),
-                        );
-                        *error = None;
-                    }
-                    BottomBar::SearchHistory { query } => {
-                        query.extend(
-                            content
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(256usize.saturating_sub(query.chars().count())),
-                        );
-                        self.history_query = query.clone();
-                        run_hist_search = true;
-                    }
-                    BottomBar::WorkspaceSearch { query } => {
-                        query.extend(
-                            content
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(256usize.saturating_sub(query.chars().count())),
-                        );
-                        ui.search.query = query.clone();
-                    }
-                    BottomBar::GitCommit { message, error } => {
-                        message.extend(
-                            content
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(512usize.saturating_sub(message.chars().count())),
-                        );
-                        *error = None;
-                    }
-                    BottomBar::Replace { input, error } => {
-                        input.extend(
-                            content
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(512usize.saturating_sub(input.chars().count())),
-                        );
-                        *error = None;
-                    }
-                    BottomBar::AddSshHost { input, error, .. }
-                    | BottomBar::SftpUpload { input, error } => {
-                        input.extend(
-                            content
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(512usize.saturating_sub(input.chars().count())),
-                        );
-                        *error = None;
-                    }
-                    BottomBar::SshSecretPrompt { input, error, .. } => {
-                        input.extend(
-                            content
-                                .chars()
-                                .filter(|c| !c.is_control())
-                                .take(256usize.saturating_sub(input.chars().count())),
-                        );
-                        *error = None;
-                    }
-                    BottomBar::None => {}
-                }
-            }
-            if run_find {
-                self.run_find(win, false, true);
-            }
-            if run_hist_search {
+    fn edit_bottom_bar(&mut self, win: WindowId, edit: BarEdit<'_>) -> bool {
+        let Some(ui) = self.windows_ui.get_mut(&win) else {
+            return false;
+        };
+        ui.bar.edit(edit);
+        match &ui.bar {
+            BottomBar::None => return false,
+            BottomBar::Find { .. } => self.run_find(win, false, true),
+            BottomBar::SearchHistory { query } => {
+                self.history_query.clone_from(query);
                 self.refresh_history_list();
             }
+            BottomBar::WorkspaceSearch { query } => ui.search.query.clone_from(query),
+            _ => {}
+        }
+        true
+    }
+
+    fn insert_text(&mut self, win: WindowId, content: &str, is_paste: bool) {
+        if self.edit_bottom_bar(win, BarEdit::Insert(content)) {
             return;
         }
 
@@ -2931,44 +3066,91 @@ impl App {
             Message::ReloadConfigNow => {
                 self.reload_config();
             }
+            Message::Ignore => {}
             Message::TogglePalette(win, mode) => {
+                if let Some(pal) = self
+                    .windows_ui
+                    .get_mut(&win)
+                    .and_then(|u| u.palette.as_mut())
+                {
+                    if pal.effective_mode_and_query().0 == mode {
+                        return Task::none();
+                    }
+                    if pal.mode == mode {
+                        pal.query.clear();
+                        pal.selected = 0;
+                        return Task::none();
+                    }
+                }
                 return self.open_palette(win, mode);
+            }
+            Message::PaletteClear(win) => {
+                if let Some(pal) = self
+                    .windows_ui
+                    .get_mut(&win)
+                    .and_then(|u| u.palette.as_mut())
+                {
+                    pal.query.clear();
+                    pal.selected = 0;
+                }
+            }
+            Message::PaletteMove(win, movement) => {
+                let count = self.palette_items_for(win).len();
+                if let Some(ui) = self.windows_ui.get_mut(&win)
+                    && let Some(pal) = &mut ui.palette
+                {
+                    pal.navigate(
+                        movement,
+                        count,
+                        palette_page_size(ui.window_size.height, pal.effective_mode_and_query().0),
+                    );
+                }
             }
             Message::PaletteClose(win) => {
                 if let Some(ui) = self.windows_ui.get_mut(&win) {
                     ui.palette = None;
                 }
             }
-            Message::PaletteFilesScanned(win, files) => {
+            Message::PaletteFilesScanned(win, scan_id, root, files) => {
                 if let Some(ui) = self.windows_ui.get_mut(&win)
+                    && ui.scan_id == scan_id
                     && let Some(pal) = &mut ui.palette
+                    && pal.mode == PaletteMode::Files
                 {
+                    pal.root = Some(root);
                     pal.files = files;
                     pal.scanning = false;
                 }
             }
             Message::PaletteExecute(win, idx) => {
                 let items = self.palette_items_for(win);
-                let chosen = items.get(idx).cloned();
-                if let Some(ui) = self.windows_ui.get_mut(&win) {
-                    ui.palette = None;
-                }
-                if let Some(item) = chosen {
-                    match item {
-                        PaletteItem::Command { command, .. } => {
-                            self.recent_commands.record(command.action_id());
-                            return self.execute_command(win, command);
+                let Some(item) = items.get(idx).cloned() else {
+                    return Task::none();
+                };
+                let palette = self
+                    .windows_ui
+                    .get_mut(&win)
+                    .and_then(|ui| ui.palette.take());
+                match item {
+                    PaletteItem::Command { command, .. } => {
+                        self.recent_commands.record(command.action_id());
+                        return self.execute_command(win, command);
+                    }
+                    PaletteItem::Pane(pane) => {
+                        if self.workspace.focus_pane(win, pane.id) {
+                            self.on_tab_switched(win);
                         }
-                        PaletteItem::File { rel_path, .. } => {
-                            match self.open_file_in_window(win, &rel_path) {
-                                Ok((_, task)) => {
-                                    self.recent_files.record(rel_path);
-                                    return task;
-                                }
-                                Err(err) => {
-                                    if let Some(ui) = self.windows_ui.get_mut(&win) {
-                                        ui.notice = Some(format!("Open failed · {err}"));
-                                    }
+                    }
+                    PaletteItem::File { rel_path, .. } => {
+                        let Some(root) = palette.and_then(|pal| pal.root) else {
+                            return Task::none();
+                        };
+                        let path = root.join(rel_path);
+                        match self.open_local_file(win, &path) {
+                            Ok((_, task)) => return task,
+                            Err(err) => {
+                                if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                    ui.notice = Some(format!("Open failed · {err}"));
                                 }
                             }
                         }
@@ -3147,24 +3329,7 @@ impl App {
             }
             Message::PromoteHistoryViewer(win, mode) => {
                 if let Some(viewer) = self.history_viewer.take() {
-                    let combined: String = viewer
-                        .chunks
-                        .iter()
-                        .map(|c| c.text.as_str())
-                        .collect::<String>();
-                    let shown = if combined.trim().is_empty() {
-                        "(no logged output)".to_owned()
-                    } else {
-                        combined
-                    };
-                    return self.open_preview_with_mode(
-                        win,
-                        "History",
-                        viewer.title,
-                        shown,
-                        viewer.has_more,
-                        mode,
-                    );
+                    return self.open_history_preview(win, viewer, mode);
                 }
             }
             Message::CloseModalEditor(win) => {
@@ -3298,21 +3463,75 @@ impl App {
                 }
             }
             Message::WorkspaceEnterDir(win, path) => {
-                if let Some(ui) = self.windows_ui.get_mut(&win) {
-                    ui.browser.current = path;
-                    ui.browser.preview = None;
+                let listing = self
+                    .windows_ui
+                    .get(&win)
+                    .map(|ui| list_directory(&ui.browser.root, &path, ui.browser.show_hidden));
+                match listing {
+                    Some(Ok(listing)) => {
+                        let target = listing.current.clone();
+                        if let Some(ui) = self.windows_ui.get_mut(&win) {
+                            ui.browser.root = listing.root;
+                            ui.browser.current = listing.current;
+                            ui.browser.rel_dir = listing.rel_dir;
+                            ui.browser.visible_entries = crate::chrome_ui::WORKSPACE_BATCH;
+                            ui.browser.entries = listing.entries;
+                            ui.browser.truncated = listing.truncated;
+                            ui.browser.loaded = true;
+                            ui.browser.preview = None;
+                            ui.browser.error = None;
+                        }
+                        self.navigate_active_terminal_to_dir(win, &target);
+                    }
+                    Some(Err(err)) => {
+                        if let Some(ui) = self.windows_ui.get_mut(&win) {
+                            ui.browser.error = Some(err);
+                        }
+                    }
+                    None => {}
                 }
-                self.refresh_workspace_browser(win);
             }
             Message::WorkspaceGoUp(win) => {
-                if let Some(ui) = self.windows_ui.get_mut(&win)
-                    && let Some(parent) = ui.browser.current.parent()
-                    && parent.starts_with(&ui.browser.root)
-                {
-                    ui.browser.current = parent.to_path_buf();
-                    ui.browser.preview = None;
+                let step = self.windows_ui.get(&win).and_then(|ui| {
+                    let parent = ui.browser.current.parent()?.to_path_buf();
+                    let widening = !parent.starts_with(&ui.browser.root);
+                    let next_root = if widening {
+                        parent.clone()
+                    } else {
+                        ui.browser.root.clone()
+                    };
+                    Some((next_root, parent, widening, ui.browser.show_hidden))
+                });
+                if let Some((next_root, parent, widening, show_hidden)) = step {
+                    match list_directory(&next_root, &parent, show_hidden) {
+                        Ok(listing) => {
+                            let target = listing.current.clone();
+                            if widening {
+                                self.cancel_workspace_search(win);
+                            }
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.browser.root = listing.root;
+                                ui.browser.current = listing.current;
+                                ui.browser.rel_dir = listing.rel_dir;
+                                ui.browser.visible_entries = crate::chrome_ui::WORKSPACE_BATCH;
+                                ui.browser.entries = listing.entries;
+                                ui.browser.truncated = listing.truncated;
+                                ui.browser.loaded = true;
+                                ui.browser.preview = None;
+                                ui.browser.error = None;
+                                if widening {
+                                    ui.search.outcome = None;
+                                }
+                            }
+                            self.navigate_active_terminal_to_dir(win, &target);
+                        }
+                        Err(err) => {
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.browser.error = Some(err);
+                            }
+                        }
+                    }
                 }
-                self.refresh_workspace_browser(win);
             }
             Message::WorkspaceFollowCwd(win) => {
                 let cwd = self.active_window_cwd(win);
@@ -3324,6 +3543,14 @@ impl App {
                     ui.search.outcome = None;
                 }
                 self.refresh_workspace_browser(win);
+            }
+            Message::WorkspaceShowMore(win) => {
+                if let Some(ui) = self.windows_ui.get_mut(&win) {
+                    let browser = &mut ui.browser;
+                    browser.visible_entries = (browser.visible_entries
+                        + crate::chrome_ui::WORKSPACE_BATCH)
+                        .min(browser.entries.len());
+                }
             }
             Message::WorkspaceToggleHidden(win) => {
                 if let Some(ui) = self.windows_ui.get_mut(&win) {
@@ -3456,7 +3683,6 @@ impl App {
                     if let Some(ui) = self.windows_ui.get_mut(&win) {
                         ui.git.diff = None;
                     }
-                    self.recent_files.record(rel);
                     return task;
                 }
                 Err(err) => {
@@ -3633,6 +3859,7 @@ impl App {
                 if let Ok((tid, _)) = self.workspace.open_tab(win, PaneKind::Terminal(sid)) {
                     self.workspace.rename_tab(win, tid, Some(prof.name.clone()));
                     self.reconcile_hibernation();
+                    self.sync_workspace_to_active_terminal(win);
                     self.autosave_window(win);
                     if let Some(ui) = self.windows_ui.get_mut(&win) {
                         ui.notice = Some(format!("Launched profile '{}'", prof.name));
@@ -3762,33 +3989,15 @@ impl App {
                 {
                     Ok(page) => {
                         let mode = self.settings_store.current().preview_mode;
+                        let viewer = HistoryViewerState {
+                            session_id,
+                            title,
+                            page,
+                        };
                         if mode == PreviewOpenMode::Inline {
-                            self.history_viewer = Some(HistoryViewerState {
-                                session_id,
-                                title,
-                                chunks: page.chunks,
-                                oldest_chunk_id: page.oldest_chunk_id,
-                                has_more: page.has_more,
-                            });
+                            self.history_viewer = Some(viewer);
                         } else {
-                            let combined: String = page
-                                .chunks
-                                .iter()
-                                .map(|c| c.text.as_str())
-                                .collect::<String>();
-                            let shown = if combined.trim().is_empty() {
-                                "(no logged output)".to_owned()
-                            } else {
-                                combined
-                            };
-                            return self.open_preview_with_mode(
-                                win,
-                                "History",
-                                title,
-                                shown,
-                                page.has_more,
-                                mode,
-                            );
+                            return self.open_history_preview(win, viewer, mode);
                         }
                     }
                     Err(err) => {
@@ -3803,21 +4012,14 @@ impl App {
             }
             Message::LoadOlderScrollback(win) => {
                 if let Some(viewer) = self.history_viewer.as_mut()
-                    && viewer.has_more
-                    && let Some(before_id) = viewer.oldest_chunk_id
+                    && viewer.page.has_more
+                    && let Some(before_id) = viewer.page.oldest_chunk_id
                 {
                     match self
                         .history_store
                         .get_scrollback_page(&viewer.session_id, before_id, 40)
                     {
-                        Ok(page) => {
-                            let mut combined = page.chunks;
-                            combined.append(&mut viewer.chunks);
-                            viewer.chunks = combined;
-                            viewer.oldest_chunk_id =
-                                page.oldest_chunk_id.or(viewer.oldest_chunk_id);
-                            viewer.has_more = page.has_more;
-                        }
+                        Ok(page) => viewer.prepend(page),
                         Err(err) => {
                             if let Some(ui) = self.windows_ui.get_mut(&win) {
                                 ui.notice = Some(format!("Scrollback load failed · {err}"));
@@ -4121,6 +4323,7 @@ impl App {
                             Some(format!("{}: {}", t.source.label(), t.name)),
                         );
                         self.reconcile_hibernation();
+                        self.sync_workspace_to_active_terminal(win);
                         self.autosave_window(win);
                         if let Some(ui) = self.windows_ui.get_mut(&win) {
                             ui.notice = Some(format!("Running {}", t.display_command));
@@ -4310,6 +4513,7 @@ impl App {
                 }
                 self.workspace.focus_pane(win, pane);
                 self.reconcile_hibernation();
+                self.sync_workspace_to_active_terminal(win);
             }
             Message::NewTab(win) => {
                 self.commit_rename_if_active(win);
@@ -4486,6 +4690,7 @@ impl App {
                 {
                     return self.close_window_now(win);
                 }
+                self.sync_workspace_to_active_terminal(win);
                 self.autosave_window(win);
             }
             Message::SplitPane {
@@ -4504,6 +4709,7 @@ impl App {
                     self.terminals.remove(&sid);
                 } else {
                     self.reconcile_hibernation();
+                    self.sync_workspace_to_active_terminal(win);
                     self.autosave_window(win);
                 }
             }
@@ -4534,6 +4740,7 @@ impl App {
                 match self.workspace.extract_pane_to_tab(win, pane_id) {
                     Ok(_) => {
                         self.reconcile_hibernation();
+                        self.sync_workspace_to_active_terminal(win);
                         self.autosave_window(win);
                         if let Some(ui) = self.windows_ui.get_mut(&win) {
                             ui.notice = Some("Extracted pane to new tab".to_owned());
@@ -4568,6 +4775,7 @@ impl App {
                 if let Some(removed) = self.workspace.unsplit_tab(win, tab_id, keep_pane) {
                     self.cleanup_panes(removed);
                     self.reconcile_hibernation();
+                    self.sync_workspace_to_active_terminal(win);
                     self.autosave_window(win);
                 }
             }
@@ -4634,7 +4842,12 @@ impl App {
                 let mut should_exit = false;
                 let mut logged_chunks: Vec<String> = Vec::new();
                 let mut osc_edits: Vec<OscEditRequest> = Vec::new();
+                let mut reported_cwd: Option<PathBuf> = None;
                 let mut session_exited = false;
+                let prev_cwd = term
+                    .last_cwd
+                    .clone()
+                    .unwrap_or_else(|| term.launch.cwd.clone());
                 let log_enabled = self.settings_store.current().history_logging_enabled;
                 let items = session.consume(batch);
                 let hibernated = term.activity == ActivityState::Hibernated;
@@ -4652,6 +4865,9 @@ impl App {
                                     term.send(reply);
                                 }
                                 osc_edits.extend(term.screen.take_edit_requests());
+                                if let Some(cwd) = term.screen.take_reported_cwd() {
+                                    reported_cwd = Some(cwd);
+                                }
                                 if owner
                                     .and_then(|w| self.windows_ui.get(&w))
                                     .is_some_and(|u| matches!(u.bar, BottomBar::Find { .. }))
@@ -4673,8 +4889,27 @@ impl App {
                         }
                     }
                 }
+                // Cache the shell directory on output so tab rendering doesn't poll every PID.
+                let next_cwd = term
+                    .process_cwd()
+                    .filter(|path| path.is_dir())
+                    .or_else(|| reported_cwd.filter(|path| path.is_dir()));
+                let mut cwd_changed: Option<PathBuf> = None;
+                if let Some(cwd) = next_cwd {
+                    let prev_canon = fs::canonicalize(&prev_cwd).unwrap_or(prev_cwd);
+                    let next_canon = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+                    if next_canon != prev_canon {
+                        cwd_changed = Some(next_canon);
+                    }
+                    term.last_cwd = Some(cwd);
+                }
                 let next_task = term.receive(sid);
                 if let Some(win) = owner {
+                    if let Some(new_cwd) = cwd_changed
+                        && self.active_tab_terminal_id(win) == Some(sid)
+                    {
+                        self.sync_workspace_to_cwd(win, new_cwd);
+                    }
                     for req in osc_edits {
                         self.handle_osc_edit_request(win, sid, req);
                     }
@@ -4891,6 +5126,7 @@ impl App {
                 {
                     return self.close_window_now(win);
                 }
+                self.sync_workspace_to_active_terminal(win);
                 self.autosave_window(win);
             }
             Message::Detach {
@@ -5028,6 +5264,10 @@ impl App {
                 match self.workspace.commit_transfer(xfer_id) {
                     Ok(committed) => {
                         self.reconcile_hibernation();
+                        self.sync_workspace_to_active_terminal(committed.destination);
+                        if !committed.source_empty {
+                            self.sync_workspace_to_active_terminal(committed.source);
+                        }
                         if let Some(ui) = self.windows_ui.get_mut(&committed.destination) {
                             ui.staged_transfer = None;
                             ui.notice = Some("Transferred cleanly".to_owned());
@@ -5949,6 +6189,7 @@ impl App {
                                 .rename_tab(win, tid, Some(format!("Docker: {target}")));
                             self.workspace.focus_pane(win, pane);
                             self.reconcile_hibernation();
+                            self.sync_workspace_to_active_terminal(win);
                             self.autosave_window(win);
                             if let Some(ui) = self.windows_ui.get_mut(&win) {
                                 ui.docker.notice = Some(format!("Opened exec shell in '{target}'"));
@@ -6186,6 +6427,97 @@ impl App {
             .collect()
     }
 
+    fn quick_open_start(&self, win: WindowId) -> PathBuf {
+        if let Some(PaneKind::Editor(id)) = self.focused_pane(win).map(|pane| pane.kind)
+            && let Some(editor) = self.editors.get(&id)
+            && editor.remote.is_none()
+            && let Some(parent) = editor.doc.path().and_then(Path::parent)
+        {
+            return parent.to_owned();
+        }
+        self.active_window_cwd(win)
+    }
+
+    fn pane_entries(&self, win: WindowId) -> Vec<PaneEntry> {
+        let (Some(state), Some(ui)) = (self.workspace.window(win), self.windows_ui.get(&win))
+        else {
+            return Vec::new();
+        };
+        let mut tabs: Vec<_> = state.tabs.iter().enumerate().collect();
+        tabs.sort_by_key(|(_, tab)| {
+            (
+                state.active_tab != Some(tab.id),
+                ui.recent_tabs
+                    .iter()
+                    .position(|id| *id == tab.id)
+                    .unwrap_or(usize::MAX),
+            )
+        });
+        let mut entries = Vec::new();
+        for (index, tab) in tabs {
+            let mut panes: Vec<_> = tab.panes().into_iter().enumerate().collect();
+            let split = panes.len() > 1;
+            panes.sort_by_key(|(_, pane)| pane.id != tab.focused);
+            for (i, pane) in panes {
+                let (mut title, path, status) = match pane.kind {
+                    PaneKind::Editor(id) => {
+                        let Some(editor) = self.editors.get(&id) else {
+                            continue;
+                        };
+                        let path = match &editor.remote {
+                            Some(target) => target.remote_path.clone(),
+                            None => editor
+                                .doc
+                                .path()
+                                .map(display_home_path)
+                                .unwrap_or_else(|| "Untitled".into()),
+                        };
+                        (
+                            editor.display_title(),
+                            path,
+                            PaneStatus::Editor {
+                                dirty: editor.doc.is_dirty(),
+                            },
+                        )
+                    }
+                    PaneKind::Terminal(id) => {
+                        let Some(term) = self.terminals.get(&id) else {
+                            continue;
+                        };
+                        let cwd = Self::live_terminal_cwd(term);
+                        let title = term.navigation_title(&cwd, true);
+                        let job = term
+                            .session
+                            .as_ref()
+                            .and_then(Session::pid)
+                            .and_then(foreground_job);
+                        (
+                            title,
+                            display_home_path(&cwd),
+                            PaneStatus::Terminal {
+                                running: term.session.is_some(),
+                                job,
+                            },
+                        )
+                    }
+                };
+                if let Some(label) = &tab.label {
+                    title = format!("{label} · {title}");
+                }
+                entries.push(PaneEntry {
+                    id: pane.id,
+                    tab: index + 1,
+                    split: split.then_some(i + 1),
+                    title,
+                    path,
+                    status,
+                    current: state.active_tab == Some(tab.id) && pane.id == tab.focused,
+                });
+            }
+        }
+        entries
+    }
+
     fn palette_items_for(&self, win: WindowId) -> Vec<PaletteItem> {
         let Some(pal) = self.windows_ui.get(&win).and_then(|u| u.palette.as_ref()) else {
             return Vec::new();
@@ -6216,23 +6548,29 @@ impl App {
             }
             return Task::none();
         }
-        if let Some(ui) = self.windows_ui.get_mut(&win) {
-            ui.palette = Some(PaletteState::new(mode));
-            ui.settings_open = false;
-            ui.bar = BottomBar::None;
+        let mut palette = PaletteState::new(mode);
+        if mode == PaletteMode::Tabs {
+            palette.panes = self.pane_entries(win);
         }
+        let Some(ui) = self.windows_ui.get_mut(&win) else {
+            return Task::none();
+        };
+        ui.palette = Some(palette);
+        ui.settings_open = false;
+        ui.bar = BottomBar::None;
         if mode == PaletteMode::Files {
-            let root = self.launch.cwd.clone();
+            ui.scan_id = ui.scan_id.wrapping_add(1);
+            let scan_id = ui.scan_id;
+            let start = self.quick_open_start(win);
+            let (tx, rx) = async_channel::bounded(1);
+            std::thread::spawn(move || {
+                let root = project_root(&start);
+                let files = scan_workspace_files(&root);
+                let _ = tx.send_blocking(Message::PaletteFilesScanned(win, scan_id, root, files));
+            });
             return Task::perform(
-                async move {
-                    let (tx, rx) = async_channel::bounded(1);
-                    std::thread::spawn(move || {
-                        let files = scan_workspace_files(&root);
-                        let _ = tx.send_blocking(files);
-                    });
-                    rx.recv().await.unwrap_or_default()
-                },
-                move |files| Message::PaletteFilesScanned(win, files),
+                async move { rx.recv().await.unwrap_or(Message::Ignore) },
+                |msg| msg,
             );
         }
         Task::none()
@@ -6254,6 +6592,7 @@ impl App {
                 }
                 Task::none()
             }
+            Key::Character("o" | "O") if ctrl && shift => self.open_palette(win, PaletteMode::Tabs),
             Key::Character("p" | "P") if ctrl && shift => {
                 self.open_palette(win, PaletteMode::Commands)
             }
@@ -6261,33 +6600,18 @@ impl App {
                 self.open_palette(win, PaletteMode::Files)
             }
             Key::Named(Named::ArrowDown) => {
-                let len = self.palette_items_for(win).len();
-                if len > 0
-                    && let Some(pal) = self
-                        .windows_ui
-                        .get_mut(&win)
-                        .and_then(|u| u.palette.as_mut())
-                {
-                    pal.selected = (pal.selected + 1) % len;
-                }
-                Task::none()
+                self.update(Message::PaletteMove(win, PaletteMove::Down))
             }
-            Key::Named(Named::ArrowUp) => {
-                let len = self.palette_items_for(win).len();
-                if len > 0
-                    && let Some(pal) = self
-                        .windows_ui
-                        .get_mut(&win)
-                        .and_then(|u| u.palette.as_mut())
-                {
-                    pal.selected = if pal.selected == 0 {
-                        len - 1
-                    } else {
-                        pal.selected - 1
-                    };
-                }
-                Task::none()
+            Key::Named(Named::ArrowUp) => self.update(Message::PaletteMove(win, PaletteMove::Up)),
+            Key::Named(Named::PageDown) => {
+                self.update(Message::PaletteMove(win, PaletteMove::PageDown))
             }
+            Key::Named(Named::PageUp) => {
+                self.update(Message::PaletteMove(win, PaletteMove::PageUp))
+            }
+            Key::Named(Named::Home) => self.update(Message::PaletteMove(win, PaletteMove::First)),
+            Key::Named(Named::End) => self.update(Message::PaletteMove(win, PaletteMove::Last)),
+            Key::Character("u" | "U") if ctrl => self.update(Message::PaletteClear(win)),
             Key::Named(Named::ArrowRight | Named::Tab) => {
                 let items = self.palette_items_for(win);
                 if let Some(pal) = self
@@ -6295,7 +6619,17 @@ impl App {
                     .get_mut(&win)
                     .and_then(|u| u.palette.as_mut())
                 {
-                    pal.apply_right_arrow_completion(&items);
+                    let selected = pal.selected;
+                    if pal.apply_right_arrow_completion(&items)
+                        && let Some(PaletteItem::Pane(pane)) = items.get(selected)
+                    {
+                        // Several terminals can have the same completed title.
+                        pal.selected = pal
+                            .matching_panes()
+                            .iter()
+                            .position(|p| p.id == pane.id)
+                            .unwrap_or(0);
+                    }
                 }
                 Task::none()
             }
@@ -6342,6 +6676,7 @@ impl App {
         match cmd {
             Command::TogglePaletteCommands => self.open_palette(win, PaletteMode::Commands),
             Command::TogglePaletteFiles => self.open_palette(win, PaletteMode::Files),
+            Command::TogglePaletteTabs => self.open_palette(win, PaletteMode::Tabs),
             Command::ToggleSettings => self.update(Message::ToggleSettings(win)),
             Command::ToggleSidebar => self.update(Message::ToggleSidebar),
             Command::ToggleFullscreen => {
@@ -6450,6 +6785,7 @@ impl App {
             Command::FocusNextPane | Command::FocusPrevPane => {
                 self.workspace.cycle_focus(win);
                 self.reconcile_hibernation();
+                self.sync_workspace_to_active_terminal(win);
                 Task::none()
             }
             Command::DetachPane => {
@@ -6581,6 +6917,201 @@ impl App {
                 Task::none()
             }
             Command::SelectTheme(id) => self.update(Message::SelectTheme(id)),
+        }
+    }
+
+    fn set_bar_error(&mut self, win: WindowId, error: String) {
+        if let Some(ui) = self.windows_ui.get_mut(&win) {
+            ui.bar.set_error(Some(error));
+        }
+    }
+
+    fn finish_bar_action(
+        &mut self,
+        win: WindowId,
+        result: Result<String, String>,
+    ) -> Task<Message> {
+        match result {
+            Ok(notice) => {
+                if let Some(ui) = self.windows_ui.get_mut(&win) {
+                    ui.notice = Some(notice);
+                }
+                self.update(Message::CloseBar(win))
+            }
+            Err(error) => {
+                self.set_bar_error(win, error);
+                Task::none()
+            }
+        }
+    }
+
+    fn submit_bottom_bar(&mut self, win: WindowId, bar: BottomBar, shift: bool) -> Task<Message> {
+        match bar {
+            BottomBar::OpenFile { input, .. } => {
+                match self.open_file_in_window(win, &input) {
+                    Ok((_, task)) => {
+                        let close = self.update(Message::CloseBar(win));
+                        return Task::batch([close, task]);
+                    }
+                    Err(err) => {
+                        self.set_bar_error(win, err);
+                    }
+                }
+                Task::none()
+            }
+            BottomBar::Find { .. } => {
+                self.run_find(win, shift, false);
+                Task::none()
+            }
+            BottomBar::SaveWorkspace { input, .. } => {
+                let snap = self.snapshot_window(win);
+                let result = self
+                    .session_store
+                    .save_named_workspace(&input, snap)
+                    .map(|saved| format!("Saved workspace '{saved}'"));
+                self.finish_bar_action(win, result)
+            }
+            BottomBar::AddProfile { input, .. } => {
+                let result = parse_profile_prompt(&input)
+                    .and_then(|prof| self.profile_store.add_or_update(prof))
+                    .map(|saved| format!("Saved profile '{}'", saved.name));
+                self.finish_bar_action(win, result)
+            }
+            BottomBar::AddSnippet { input, .. } => {
+                let result = parse_snippet_prompt(&input)
+                    .and_then(|(name, content)| {
+                        self.snippet_store.add(&name, &content, None, Vec::new())
+                    })
+                    .map(|saved| format!("Saved snippet '{}'", saved.name));
+                self.finish_bar_action(win, result)
+            }
+            BottomBar::SearchHistory { .. } => {
+                self.refresh_history_list();
+                self.update(Message::CloseBar(win))
+            }
+            BottomBar::WorkspaceSearch { .. } => {
+                let close = self.update(Message::CloseBar(win));
+                let run = self.start_workspace_search(win);
+                Task::batch([close, run])
+            }
+            BottomBar::GitCommit { message, .. } => {
+                let result = self
+                    .windows_ui
+                    .get(&win)
+                    .and_then(|u| u.git.status.as_ref())
+                    .ok_or_else(|| "No active Git repository".to_owned())
+                    .and_then(|status| {
+                        git_commit(&status.repo_root, &message).map_err(|e| e.to_string())
+                    })
+                    .map(|summary| format!("Committed · {summary}"));
+                if result.is_ok() {
+                    self.refresh_git_panel(win);
+                }
+                self.finish_bar_action(win, result)
+            }
+            BottomBar::Replace { input, .. } => {
+                let Some((needle, repl)) = input.split_once("=>") else {
+                    self.set_bar_error(win, "Use format: find => replace".to_owned());
+                    return Task::none();
+                };
+                let q = needle.trim();
+                let r = repl.trim_start();
+                if let Some(PaneKind::Editor(did)) = self.focused_pane(win).map(|p| p.kind)
+                    && let Some(ed) = self.editors.get_mut(&did)
+                {
+                    if shift {
+                        let n = ed.doc.replace_all(q, r);
+                        if let Some(ui) = self.windows_ui.get_mut(&win) {
+                            ui.notice = Some(format!("Replaced {n} matches"));
+                        }
+                        return self.update(Message::CloseBar(win));
+                    } else if ed.doc.replace_next(q, r) {
+                        ed.doc.ensure_cursor_visible(ed.visible_lines);
+                        if let Some(ui) = self.windows_ui.get_mut(&win) {
+                            ui.notice = Some("Replaced match".to_owned());
+                        }
+                    } else {
+                        self.set_bar_error(win, "No matches".to_owned());
+                    }
+                } else {
+                    self.set_bar_error(win, "Focus an editor pane first".to_owned());
+                }
+                Task::none()
+            }
+            BottomBar::AddSshHost { edit_id, input, .. } => {
+                let existing = edit_id
+                    .as_deref()
+                    .and_then(|id| self.ssh_host_store.get(id))
+                    .cloned();
+                let result = parse_ssh_host_prompt(&input, existing.as_ref())
+                    .and_then(|h| self.ssh_host_store.upsert(h))
+                    .map(|saved| {
+                        if let Some(old) = existing
+                            && old.profile_fingerprint() != saved.profile_fingerprint()
+                        {
+                            self.sftp_manager.disconnect(&saved.id);
+                            self.temp_secrets.clear_host(&saved.id);
+                        }
+                        let notice = format!("Saved SSH host '{}'", saved.name);
+                        if let Some(ui) = self.windows_ui.get_mut(&win) {
+                            ui.connections.notice = Some(notice.clone());
+                            ui.connections.error = None;
+                        }
+                        notice
+                    });
+                self.finish_bar_action(win, result)
+            }
+            BottomBar::SshSecretPrompt {
+                host_id,
+                kind,
+                save_to_keyring,
+                input,
+                ..
+            } => {
+                let secret = SecretString::new(input);
+                if secret.is_empty() {
+                    self.set_bar_error(win, "Enter a secret value".to_owned());
+                    return Task::none();
+                }
+                let Some(mut host) = self.ssh_host_store.get(&host_id).cloned() else {
+                    return self.update(Message::CloseBar(win));
+                };
+                if save_to_keyring {
+                    match self.keyring.store(&host.id, kind, &secret) {
+                        Ok(()) => {
+                            host.has_keyring_secret = true;
+                            let _ = self.ssh_host_store.upsert(host.clone());
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.connections.notice = Some(format!(
+                                    "Stored {} in OS keyring ({})",
+                                    kind.as_str(),
+                                    vet_remote::KEYRING_SERVICE
+                                ));
+                                ui.connections.error = None;
+                            }
+                            self.update(Message::CloseBar(win))
+                        }
+                        Err(err) => {
+                            self.set_bar_error(win, err.to_string());
+                            Task::none()
+                        }
+                    }
+                } else {
+                    self.temp_secrets
+                        .stage(&host.id, &host.profile_fingerprint(), kind, secret);
+                    if let Some(ui) = self.windows_ui.get_mut(&win) {
+                        ui.connections.notice = Some(format!(
+                            "Staged one-shot {} for next {} connect",
+                            kind.as_str(),
+                            host.name
+                        ));
+                        ui.connections.error = None;
+                    }
+                    self.update(Message::CloseBar(win))
+                }
+            }
+            BottomBar::SftpUpload { input, .. } => self.start_sftp_upload(win, &input),
+            BottomBar::None => Task::none(),
         }
     }
 
@@ -6730,527 +7261,40 @@ impl App {
                     return Task::none();
                 }
 
-                // 3. Active bottom bar (OpenFile / Find).
-                if let Some(bar) = self.windows_ui.get(&win).map(|u| u.bar.clone()) {
-                    match bar {
-                        BottomBar::OpenFile { input, .. } => match key_ref {
-                            Key::Named(Named::Escape) => {
-                                return self.update(Message::CloseBar(win));
+                // 3. The active prompt consumes all keys, including unbound shortcuts.
+                if let Some(ui) = self.windows_ui.get_mut(&win)
+                    && !matches!(ui.bar, BottomBar::None)
+                {
+                    return match (key_ref, &mut ui.bar) {
+                        (Key::Named(Named::Escape), _) => self.update(Message::CloseBar(win)),
+                        (Key::Named(Named::Enter), bar) => {
+                            let bar = bar.clone();
+                            self.submit_bottom_bar(win, bar, shift)
+                        }
+                        (Key::Named(Named::F3), BottomBar::Find { .. }) => {
+                            self.run_find(win, shift, false);
+                            Task::none()
+                        }
+                        (
+                            Key::Named(Named::Tab),
+                            BottomBar::SshSecretPrompt {
+                                save_to_keyring, ..
+                            },
+                        ) => {
+                            *save_to_keyring = !*save_to_keyring;
+                            Task::none()
+                        }
+                        (Key::Named(Named::Backspace), _) => {
+                            self.edit_bottom_bar(win, BarEdit::Backspace);
+                            Task::none()
+                        }
+                        _ => {
+                            if let Some(s) = text {
+                                self.insert_text(win, &s, false);
                             }
-                            Key::Named(Named::Enter) => {
-                                match self.open_file_in_window(win, &input) {
-                                    Ok((_, task)) => {
-                                        self.recent_files.record(input.trim().to_owned());
-                                        let close = self.update(Message::CloseBar(win));
-                                        return Task::batch([close, task]);
-                                    }
-                                    Err(err) => {
-                                        if let Some(ui) = self.windows_ui.get_mut(&win)
-                                            && let BottomBar::OpenFile { error, .. } = &mut ui.bar
-                                        {
-                                            *error = Some(err);
-                                        }
-                                    }
-                                }
-                                return Task::none();
-                            }
-                            Key::Named(Named::Backspace) => {
-                                if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::OpenFile { input, error } = &mut ui.bar
-                                {
-                                    input.pop();
-                                    *error = None;
-                                }
-                                return Task::none();
-                            }
-                            _ => {
-                                if let Some(s) = text {
-                                    self.insert_text(win, &s, false);
-                                }
-                                return Task::none();
-                            }
-                        },
-                        BottomBar::Find { .. } => match key_ref {
-                            Key::Named(Named::Escape) => {
-                                return self.update(Message::CloseBar(win));
-                            }
-                            Key::Named(Named::Enter | Named::F3) => {
-                                self.run_find(win, shift, false);
-                                return Task::none();
-                            }
-                            Key::Named(Named::Backspace) => {
-                                if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::Find { query, .. } = &mut ui.bar
-                                {
-                                    query.pop();
-                                }
-                                self.run_find(win, false, true);
-                                return Task::none();
-                            }
-                            _ => {
-                                if let Some(s) = text {
-                                    self.insert_text(win, &s, false);
-                                }
-                                return Task::none();
-                            }
-                        },
-                        BottomBar::SaveWorkspace { input, .. } => match key_ref {
-                            Key::Named(Named::Escape) => {
-                                return self.update(Message::CloseBar(win));
-                            }
-                            Key::Named(Named::Enter) => {
-                                let snap = self.snapshot_window(win);
-                                match self.session_store.save_named_workspace(&input, snap) {
-                                    Ok(saved) => {
-                                        if let Some(ui) = self.windows_ui.get_mut(&win) {
-                                            ui.notice = Some(format!("Saved workspace '{saved}'"));
-                                        }
-                                        return self.update(Message::CloseBar(win));
-                                    }
-                                    Err(err) => {
-                                        if let Some(ui) = self.windows_ui.get_mut(&win)
-                                            && let BottomBar::SaveWorkspace { error, .. } =
-                                                &mut ui.bar
-                                        {
-                                            *error = Some(err);
-                                        }
-                                    }
-                                }
-                                return Task::none();
-                            }
-                            Key::Named(Named::Backspace) => {
-                                if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::SaveWorkspace { input, error } = &mut ui.bar
-                                {
-                                    input.pop();
-                                    *error = None;
-                                }
-                                return Task::none();
-                            }
-                            _ => {
-                                if let Some(s) = text {
-                                    self.insert_text(win, &s, false);
-                                }
-                                return Task::none();
-                            }
-                        },
-                        BottomBar::AddProfile { input, .. } => match key_ref {
-                            Key::Named(Named::Escape) => {
-                                return self.update(Message::CloseBar(win));
-                            }
-                            Key::Named(Named::Enter) => {
-                                match parse_profile_prompt(&input)
-                                    .and_then(|prof| self.profile_store.add_or_update(prof))
-                                {
-                                    Ok(saved) => {
-                                        if let Some(ui) = self.windows_ui.get_mut(&win) {
-                                            ui.notice =
-                                                Some(format!("Saved profile '{}'", saved.name));
-                                        }
-                                        return self.update(Message::CloseBar(win));
-                                    }
-                                    Err(err) => {
-                                        if let Some(ui) = self.windows_ui.get_mut(&win)
-                                            && let BottomBar::AddProfile { error, .. } = &mut ui.bar
-                                        {
-                                            *error = Some(err);
-                                        }
-                                    }
-                                }
-                                return Task::none();
-                            }
-                            Key::Named(Named::Backspace) => {
-                                if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::AddProfile { input, error } = &mut ui.bar
-                                {
-                                    input.pop();
-                                    *error = None;
-                                }
-                                return Task::none();
-                            }
-                            _ => {
-                                if let Some(s) = text {
-                                    self.insert_text(win, &s, false);
-                                }
-                                return Task::none();
-                            }
-                        },
-                        BottomBar::AddSnippet { input, .. } => match key_ref {
-                            Key::Named(Named::Escape) => {
-                                return self.update(Message::CloseBar(win));
-                            }
-                            Key::Named(Named::Enter) => {
-                                match parse_snippet_prompt(&input).and_then(|(name, content)| {
-                                    self.snippet_store.add(&name, &content, None, Vec::new())
-                                }) {
-                                    Ok(saved) => {
-                                        if let Some(ui) = self.windows_ui.get_mut(&win) {
-                                            ui.notice =
-                                                Some(format!("Saved snippet '{}'", saved.name));
-                                        }
-                                        return self.update(Message::CloseBar(win));
-                                    }
-                                    Err(err) => {
-                                        if let Some(ui) = self.windows_ui.get_mut(&win)
-                                            && let BottomBar::AddSnippet { error, .. } = &mut ui.bar
-                                        {
-                                            *error = Some(err);
-                                        }
-                                    }
-                                }
-                                return Task::none();
-                            }
-                            Key::Named(Named::Backspace) => {
-                                if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::AddSnippet { input, error } = &mut ui.bar
-                                {
-                                    input.pop();
-                                    *error = None;
-                                }
-                                return Task::none();
-                            }
-                            _ => {
-                                if let Some(s) = text {
-                                    self.insert_text(win, &s, false);
-                                }
-                                return Task::none();
-                            }
-                        },
-                        BottomBar::SearchHistory { .. } => match key_ref {
-                            Key::Named(Named::Escape) => {
-                                return self.update(Message::CloseBar(win));
-                            }
-                            Key::Named(Named::Enter) => {
-                                self.refresh_history_list();
-                                return self.update(Message::CloseBar(win));
-                            }
-                            Key::Named(Named::Backspace) => {
-                                if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::SearchHistory { query } = &mut ui.bar
-                                {
-                                    query.pop();
-                                    self.history_query = query.clone();
-                                }
-                                self.refresh_history_list();
-                                return Task::none();
-                            }
-                            _ => {
-                                if let Some(s) = text {
-                                    self.insert_text(win, &s, false);
-                                }
-                                return Task::none();
-                            }
-                        },
-                        BottomBar::WorkspaceSearch { .. } => match key_ref {
-                            Key::Named(Named::Escape) => {
-                                return self.update(Message::CloseBar(win));
-                            }
-                            Key::Named(Named::Enter) => {
-                                let close = self.update(Message::CloseBar(win));
-                                let run = self.start_workspace_search(win);
-                                return Task::batch([close, run]);
-                            }
-                            Key::Named(Named::Backspace) => {
-                                if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::WorkspaceSearch { query } = &mut ui.bar
-                                {
-                                    query.pop();
-                                    ui.search.query = query.clone();
-                                }
-                                return Task::none();
-                            }
-                            _ => {
-                                if let Some(s) = text {
-                                    self.insert_text(win, &s, false);
-                                }
-                                return Task::none();
-                            }
-                        },
-                        BottomBar::GitCommit { message, .. } => match key_ref {
-                            Key::Named(Named::Escape) => {
-                                return self.update(Message::CloseBar(win));
-                            }
-                            Key::Named(Named::Enter) => {
-                                let repo_root = self.windows_ui.get(&win).and_then(|u| {
-                                    u.git.status.as_ref().map(|s| s.repo_root.clone())
-                                });
-                                match repo_root {
-                                    Some(root) => match git_commit(&root, &message) {
-                                        Ok(summary) => {
-                                            self.refresh_git_panel(win);
-                                            if let Some(ui) = self.windows_ui.get_mut(&win) {
-                                                ui.notice = Some(format!("Committed · {summary}"));
-                                            }
-                                            return self.update(Message::CloseBar(win));
-                                        }
-                                        Err(err) => {
-                                            if let Some(ui) = self.windows_ui.get_mut(&win)
-                                                && let BottomBar::GitCommit { error, .. } =
-                                                    &mut ui.bar
-                                            {
-                                                *error = Some(err.to_string());
-                                            }
-                                        }
-                                    },
-                                    None => {
-                                        if let Some(ui) = self.windows_ui.get_mut(&win)
-                                            && let BottomBar::GitCommit { error, .. } = &mut ui.bar
-                                        {
-                                            *error = Some("No active Git repository".to_owned());
-                                        }
-                                    }
-                                }
-                                return Task::none();
-                            }
-                            Key::Named(Named::Backspace) => {
-                                if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::GitCommit { message, error } = &mut ui.bar
-                                {
-                                    message.pop();
-                                    *error = None;
-                                }
-                                return Task::none();
-                            }
-                            _ => {
-                                if let Some(s) = text {
-                                    self.insert_text(win, &s, false);
-                                }
-                                return Task::none();
-                            }
-                        },
-                        BottomBar::Replace { input, .. } => match key_ref {
-                            Key::Named(Named::Escape) => {
-                                return self.update(Message::CloseBar(win));
-                            }
-                            Key::Named(Named::Enter) => {
-                                let Some((needle, repl)) = input.split_once("=>") else {
-                                    if let Some(ui) = self.windows_ui.get_mut(&win)
-                                        && let BottomBar::Replace { error, .. } = &mut ui.bar
-                                    {
-                                        *error = Some("Use format: find => replace".to_owned());
-                                    }
-                                    return Task::none();
-                                };
-                                let q = needle.trim();
-                                let r = repl.trim_start();
-                                if let Some(PaneKind::Editor(did)) =
-                                    self.focused_pane(win).map(|p| p.kind)
-                                    && let Some(ed) = self.editors.get_mut(&did)
-                                {
-                                    if shift {
-                                        let n = ed.doc.replace_all(q, r);
-                                        if let Some(ui) = self.windows_ui.get_mut(&win) {
-                                            ui.notice = Some(format!("Replaced {n} matches"));
-                                        }
-                                        return self.update(Message::CloseBar(win));
-                                    } else if ed.doc.replace_next(q, r) {
-                                        ed.doc.ensure_cursor_visible(ed.visible_lines);
-                                        if let Some(ui) = self.windows_ui.get_mut(&win) {
-                                            ui.notice = Some("Replaced match".to_owned());
-                                        }
-                                    } else if let Some(ui) = self.windows_ui.get_mut(&win)
-                                        && let BottomBar::Replace { error, .. } = &mut ui.bar
-                                    {
-                                        *error = Some("No matches".to_owned());
-                                    }
-                                } else if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::Replace { error, .. } = &mut ui.bar
-                                {
-                                    *error = Some("Focus an editor pane first".to_owned());
-                                }
-                                return Task::none();
-                            }
-                            Key::Named(Named::Backspace) => {
-                                if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::Replace { input, error } = &mut ui.bar
-                                {
-                                    input.pop();
-                                    *error = None;
-                                }
-                                return Task::none();
-                            }
-                            _ => {
-                                if let Some(s) = text {
-                                    self.insert_text(win, &s, false);
-                                }
-                                return Task::none();
-                            }
-                        },
-                        BottomBar::AddSshHost { edit_id, input, .. } => match key_ref {
-                            Key::Named(Named::Escape) => {
-                                return self.update(Message::CloseBar(win));
-                            }
-                            Key::Named(Named::Enter) => {
-                                let existing = edit_id
-                                    .as_deref()
-                                    .and_then(|id| self.ssh_host_store.get(id))
-                                    .cloned();
-                                match parse_ssh_host_prompt(&input, existing.as_ref())
-                                    .and_then(|h| self.ssh_host_store.upsert(h))
-                                {
-                                    Ok(saved) => {
-                                        if let Some(old) = existing
-                                            && old.profile_fingerprint()
-                                                != saved.profile_fingerprint()
-                                        {
-                                            self.sftp_manager.disconnect(&saved.id);
-                                            self.temp_secrets.clear_host(&saved.id);
-                                        }
-                                        if let Some(ui) = self.windows_ui.get_mut(&win) {
-                                            ui.connections.notice =
-                                                Some(format!("Saved SSH host '{}'", saved.name));
-                                            ui.connections.error = None;
-                                            ui.notice =
-                                                Some(format!("Saved SSH host '{}'", saved.name));
-                                        }
-                                        return self.update(Message::CloseBar(win));
-                                    }
-                                    Err(err) => {
-                                        if let Some(ui) = self.windows_ui.get_mut(&win)
-                                            && let BottomBar::AddSshHost { error, .. } = &mut ui.bar
-                                        {
-                                            *error = Some(err);
-                                        }
-                                    }
-                                }
-                                return Task::none();
-                            }
-                            Key::Named(Named::Backspace) => {
-                                if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::AddSshHost { input, error, .. } = &mut ui.bar
-                                {
-                                    input.pop();
-                                    *error = None;
-                                }
-                                return Task::none();
-                            }
-                            _ => {
-                                if let Some(s) = text {
-                                    self.insert_text(win, &s, false);
-                                }
-                                return Task::none();
-                            }
-                        },
-                        BottomBar::SshSecretPrompt {
-                            host_id,
-                            kind,
-                            save_to_keyring,
-                            input,
-                            ..
-                        } => match key_ref {
-                            Key::Named(Named::Escape) => {
-                                return self.update(Message::CloseBar(win));
-                            }
-                            Key::Named(Named::Tab) => {
-                                if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::SshSecretPrompt {
-                                        save_to_keyring, ..
-                                    } = &mut ui.bar
-                                {
-                                    *save_to_keyring = !*save_to_keyring;
-                                }
-                                return Task::none();
-                            }
-                            Key::Named(Named::Enter) => {
-                                let secret = SecretString::new(input);
-                                if secret.is_empty() {
-                                    if let Some(ui) = self.windows_ui.get_mut(&win)
-                                        && let BottomBar::SshSecretPrompt { error, .. } =
-                                            &mut ui.bar
-                                    {
-                                        *error = Some("Enter a secret value".to_owned());
-                                    }
-                                    return Task::none();
-                                }
-                                let Some(mut host) = self.ssh_host_store.get(&host_id).cloned()
-                                else {
-                                    return self.update(Message::CloseBar(win));
-                                };
-                                if save_to_keyring {
-                                    match self.keyring.store(&host.id, kind, &secret) {
-                                        Ok(()) => {
-                                            host.has_keyring_secret = true;
-                                            let _ = self.ssh_host_store.upsert(host.clone());
-                                            if let Some(ui) = self.windows_ui.get_mut(&win) {
-                                                ui.connections.notice = Some(format!(
-                                                    "Stored {} in OS keyring ({})",
-                                                    kind.as_str(),
-                                                    vet_remote::KEYRING_SERVICE
-                                                ));
-                                                ui.connections.error = None;
-                                            }
-                                            return self.update(Message::CloseBar(win));
-                                        }
-                                        Err(err) => {
-                                            if let Some(ui) = self.windows_ui.get_mut(&win)
-                                                && let BottomBar::SshSecretPrompt { error, .. } =
-                                                    &mut ui.bar
-                                            {
-                                                *error = Some(err.to_string());
-                                            }
-                                            return Task::none();
-                                        }
-                                    }
-                                } else {
-                                    self.temp_secrets.stage(
-                                        &host.id,
-                                        &host.profile_fingerprint(),
-                                        kind,
-                                        secret,
-                                    );
-                                    if let Some(ui) = self.windows_ui.get_mut(&win) {
-                                        ui.connections.notice = Some(format!(
-                                            "Staged one-shot {} for next {} connect",
-                                            kind.as_str(),
-                                            host.name
-                                        ));
-                                        ui.connections.error = None;
-                                    }
-                                    return self.update(Message::CloseBar(win));
-                                }
-                            }
-                            Key::Named(Named::Backspace) => {
-                                if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::SshSecretPrompt { input, error, .. } =
-                                        &mut ui.bar
-                                {
-                                    input.pop();
-                                    *error = None;
-                                }
-                                return Task::none();
-                            }
-                            _ => {
-                                if let Some(s) = text {
-                                    self.insert_text(win, &s, false);
-                                }
-                                return Task::none();
-                            }
-                        },
-                        BottomBar::SftpUpload { input, .. } => match key_ref {
-                            Key::Named(Named::Escape) => {
-                                return self.update(Message::CloseBar(win));
-                            }
-                            Key::Named(Named::Enter) => {
-                                return self.start_sftp_upload(win, &input);
-                            }
-                            Key::Named(Named::Backspace) => {
-                                if let Some(ui) = self.windows_ui.get_mut(&win)
-                                    && let BottomBar::SftpUpload { input, error } = &mut ui.bar
-                                {
-                                    input.pop();
-                                    *error = None;
-                                }
-                                return Task::none();
-                            }
-                            _ => {
-                                if let Some(s) = text {
-                                    self.insert_text(win, &s, false);
-                                }
-                                return Task::none();
-                            }
-                        },
-                        BottomBar::None => {}
-                    }
+                            Task::none()
+                        }
+                    };
                 }
 
                 // 4. Configurable focus-aware keybindings (defaults + config.json5 overrides).
@@ -7584,6 +7628,7 @@ impl App {
                 &self.keymap,
                 u.settings_tab,
                 &u.custom_draft,
+                u.window_size.width,
                 &cfg_path,
                 self.settings_store.last_error(),
             );
@@ -7687,7 +7732,7 @@ impl App {
             let sidebar_width = self
                 .sidebar_width_drag
                 .unwrap_or_else(|| f32::from(settings.sidebar_width))
-                .clamp(200.0, 600.0);
+                .clamp(200.0, (u.window_size.width - 200.0).clamp(200.0, 600.0));
             let sidebar = view_sidebar(
                 win,
                 settings,
@@ -7738,7 +7783,11 @@ impl App {
             root_col = root_col.push(Element::new(KeyTrap { window: win }));
         }
         if !is_fullscreen {
-            root_col = root_col.push(view_title_bar(win, p));
+            root_col = root_col.push(view_title_bar(
+                win,
+                p,
+                ui.map_or(1000.0, |u| u.window_size.width),
+            ));
         }
         if show_detached_bar {
             root_col = root_col.push(view_detached_bar(win, p));
@@ -7823,21 +7872,10 @@ impl App {
         if let Some(u) = ui
             && let Some(pal) = &u.palette
         {
-            let named = self.named_workspace_names();
-            let profiles = self.shell_profile_names();
-            let snippets = self.snippet_names();
-            let items = pal.filtered_items(&PaletteCatalog {
-                keymap: &self.keymap,
-                custom_themes: &self.settings_store.current().custom_themes,
-                named_workspaces: &named,
-                shell_profiles: &profiles,
-                snippets: &snippets,
-                recent_cmds: &self.recent_commands,
-                recent_files: &self.recent_files,
-            });
+            let items = self.palette_items_for(win);
             let overlay: Element<'_, Message> = column![
                 Element::new(KeyTrap { window: win }),
-                view_palette(win, pal, &items, p),
+                view_palette(win, pal, &items, p, u.window_size),
             ]
             .into();
             return stack![base_view, overlay].into();
@@ -7996,12 +8034,44 @@ impl App {
             .into()
     }
 
-    fn view_vertical_tab_bar<'a>(
+    fn tab_base_label(&self, tab: &TabState, index: usize) -> String {
+        if let Some(custom) = &tab.label {
+            return custom.clone();
+        }
+        match tab.focused_pane().map(|p| p.kind) {
+            Some(PaneKind::Editor(did)) => self
+                .editors
+                .get(&did)
+                .map(EditorPane::display_title)
+                .unwrap_or_else(|| format!("Tab {}", index + 1)),
+            Some(PaneKind::Terminal(sid)) => self
+                .terminals
+                .get(&sid)
+                .map(|t| t.navigation_title(t.last_cwd.as_deref().unwrap_or(&t.launch.cwd), false))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("Tab {}", index + 1)),
+            None => format!("Tab {}", index + 1),
+        }
+    }
+
+    fn tab_label(&self, tab: &TabState, index: usize) -> String {
+        let base = self.tab_base_label(tab, index);
+        let count = tab.pane_count();
+        if count > 1 {
+            format!("{base} + {}", count - 1)
+        } else {
+            base
+        }
+    }
+
+    fn view_tab_cells<'a>(
         &'a self,
         win: WindowId,
         state: &'a vet_core::WindowState,
         ui: Option<&'a WindowUi>,
-    ) -> Element<'a, Message> {
+        range: std::ops::Range<usize>,
+        max_width: f32,
+    ) -> impl Iterator<Item = Element<'a, Message>> + 'a {
         let p = &self.palette;
         let mantle = to_iced(p.mantle());
         let bg_active = to_iced(p.background);
@@ -8016,12 +8086,24 @@ impl App {
         let drag_from_idx = tab_drag.and_then(|d| state.tabs.iter().position(|t| t.id == d.tab_id));
         let renaming = ui.and_then(|u| u.renaming_tab.as_ref());
 
-        let mut col = column![].spacing(0);
-        for (idx, tab) in state.tabs.iter().enumerate() {
+        let vertical = self.settings_store.current().tab_bar_position != TabBarPosition::Top;
+        range.map(move |idx| {
+            let tab = &state.tabs[idx];
             let active = state.active_tab == Some(tab.id);
             let dirty = self.tab_has_dirty_docs(tab);
             let hibernated = !active && self.tab_is_hibernated(tab);
-            let label = truncate_tab_label(&self.tab_label(tab, idx), 22);
+            let rename = renaming.filter(|r| r.tab_id == tab.id);
+            let full_label = self.tab_label(tab, idx);
+            let chrome_width = if dirty || hibernated { 74.0 } else { 58.0 };
+            let label_limit = ((max_width - chrome_width) / 8.0).clamp(4.0, 22.0) as usize;
+            let label = truncate_tab_label(&full_label, label_limit);
+            let display_chars = if vertical {
+                0
+            } else if let Some(r) = rename {
+                r.draft.chars().count().max(10)
+            } else {
+                label.chars().count()
+            };
             let label_color = if active { fg } else { muted };
             let tab_bg = if active { bg_active } else { mantle };
             let bar_color = if active {
@@ -8029,41 +8111,32 @@ impl App {
             } else {
                 iced::Color::TRANSPARENT
             };
-            let is_renaming = renaming.is_some_and(|r| r.tab_id == tab.id);
             let is_drag_source = tab_drag.is_some_and(|d| d.tab_id == tab.id);
             let is_active_drag = tab_drag.is_some_and(|d| d.active);
             let drop_indicator = if let Some(d) = tab_drag
                 && d.active
                 && d.target_index == Some(idx)
-                && drag_from_idx.is_some_and(|from| from != idx)
+                && let Some(from) = drag_from_idx
+                && from != idx
             {
-                let edge = if drag_from_idx.is_some_and(|from| from < idx) {
-                    DropEdge::Bottom
-                } else {
-                    DropEdge::Top
+                let edge = match (vertical, from < idx) {
+                    (true, true) => DropEdge::Bottom,
+                    (true, false) => DropEdge::Top,
+                    (false, true) => DropEdge::Right,
+                    (false, false) => DropEdge::Left,
                 };
                 Some((edge, accent))
             } else {
                 None
             };
 
-            let left_strip = container(space::vertical())
-                .width(Length::Fixed(2.0))
-                .height(Fill)
-                .style(move |_| container::Style {
-                    background: Some(bar_color.into()),
-                    ..Default::default()
-                });
-
-            let center_el: Element<'_, Message> = if let Some(r) = renaming
-                && is_renaming
-            {
+            let center_el: Element<'_, Message> = if let Some(r) = rename {
                 let text_bg = if r.select_all && !r.draft.is_empty() {
                     Some(sel_bg.into())
                 } else {
                     None
                 };
-                let draft_display = format!("{}▏", r.draft);
+                let draft_display = prompt_tail(&r.draft, label_limit);
                 container(
                     container(
                         text(draft_display)
@@ -8083,7 +8156,7 @@ impl App {
                 )
                 .width(Fill)
                 .height(Fill)
-                .padding([4, 6])
+                .padding(if vertical { [4, 6] } else { [3, 8] })
                 .align_y(iced::Center)
                 .style(move |_| container::Style {
                     background: Some(bg_active.into()),
@@ -8109,11 +8182,11 @@ impl App {
                         .wrapping(iced::advanced::text::Wrapping::None),
                 );
                 let tid = tab.id;
-                DragTile::new(
-                    container(title_row)
+                let tile = DragTile::new(
+                    container(title_row.clip(true))
                         .width(Fill)
                         .height(Fill)
-                        .padding([0, 10])
+                        .padding([0, if vertical { 10 } else { 12 }])
                         .align_y(iced::Center),
                 )
                 .width(Fill)
@@ -8133,42 +8206,95 @@ impl App {
                 .dimmed(
                     (is_drag_source && is_active_drag).then_some(iced::Color { a: 0.45, ..mantle }),
                 )
-                .drop_indicator(drop_indicator)
-                .into()
+                .drop_indicator(drop_indicator);
+                if full_label.chars().count() > label_limit && !is_active_drag {
+                    styled_tooltip(tile, full_label, TooltipPosition::Bottom, *p)
+                } else {
+                    tile.into()
+                }
             };
 
-            let tab_row = container(
-                row![
-                    left_strip,
-                    center_el,
-                    button(
-                        container(text("×").size(13).color(muted))
-                            .height(Fill)
-                            .align_y(iced::Center),
-                    )
-                    .style(button::text)
+            let close = button(
+                container(text("×").size(13).color(muted))
                     .height(Fill)
-                    .padding([0, 8])
-                    .on_press(Message::CloseTab(win, tab.id)),
-                ]
-                .align_y(iced::Center),
+                    .align_y(iced::Center),
             )
-            .width(Fill)
-            .height(Length::Fixed(36.0))
-            .style(move |_| container::Style {
+            .style(button::text)
+            .height(Fill)
+            .padding([0, if vertical { 8 } else { 10 }])
+            .on_press(Message::CloseTab(win, tab.id));
+            let background = move |_: &Theme| container::Style {
                 background: Some(tab_bg.into()),
                 ..Default::default()
-            });
-
-            col = col.push(tab_row).push(
-                container(space::horizontal())
-                    .width(Fill)
-                    .height(Length::Fixed(1.0))
+            };
+            if vertical {
+                let left_strip = container(space::vertical())
+                    .width(Length::Fixed(2.0))
+                    .height(Fill)
                     .style(move |_| container::Style {
-                        background: Some(border.into()),
+                        background: Some(bar_color.into()),
                         ..Default::default()
-                    }),
-            );
+                    });
+
+                return container(row![left_strip, center_el, close].align_y(iced::Center))
+                    .width(Fill)
+                    .height(Length::Fixed(36.0))
+                    .style(background)
+                    .into();
+            }
+
+            let tab_width = (display_chars as f32 * 8.0 + chrome_width).clamp(116.0, max_width);
+            let bottom_bar_color = if active { bg_active } else { border };
+            let top_accent = container(space::horizontal())
+                .width(Fill)
+                .height(Length::Fixed(2.0))
+                .style(move |_| container::Style {
+                    background: Some(bar_color.into()),
+                    ..Default::default()
+                });
+
+            let bottom_seam = container(space::horizontal())
+                .width(Fill)
+                .height(Length::Fixed(1.0))
+                .style(move |_| container::Style {
+                    background: Some(bottom_bar_color.into()),
+                    ..Default::default()
+                });
+
+            let tab_body = row![center_el, close]
+                .width(Fill)
+                .height(Fill)
+                .align_y(iced::Center);
+            container(column![top_accent, tab_body, bottom_seam].height(Fill))
+                .width(Length::Fixed(tab_width))
+                .height(Fill)
+                .style(background)
+                .into()
+        })
+    }
+
+    fn view_vertical_tab_bar<'a>(
+        &'a self,
+        win: WindowId,
+        state: &'a vet_core::WindowState,
+        ui: Option<&'a WindowUi>,
+    ) -> Element<'a, Message> {
+        let p = &self.palette;
+        let mantle = to_iced(p.mantle());
+        let border = to_iced(p.border());
+        let muted = to_iced(p.muted());
+        let separator = || {
+            container(space::horizontal())
+                .width(Fill)
+                .height(Length::Fixed(1.0))
+                .style(move |_| container::Style {
+                    background: Some(border.into()),
+                    ..Default::default()
+                })
+        };
+        let mut col = column![].spacing(0);
+        for cell in self.view_tab_cells(win, state, ui, 0..state.tabs.len(), 200.0) {
+            col = col.push(cell).push(separator());
         }
 
         let new_tab_btn = button(
@@ -8181,28 +8307,12 @@ impl App {
         .width(Fill)
         .height(Length::Fixed(34.0))
         .padding(0)
-        .style(move |_, status| button::Style {
-            background: if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                Some(surface.into())
-            } else {
-                None
-            },
-            text_color: muted,
-            border: iced::Border::default(),
-            shadow: iced::Shadow::default(),
-            snap: true,
-        })
+        .style(tab_bar_btn(*p))
         .on_press(Message::NewTab(win));
 
         let body_col = column![
             iced::widget::scrollable(col).height(Fill),
-            container(space::horizontal())
-                .width(Fill)
-                .height(Length::Fixed(1.0))
-                .style(move |_| container::Style {
-                    background: Some(border.into()),
-                    ..Default::default()
-                }),
+            separator(),
             new_tab_btn,
         ]
         .width(Fill)
@@ -8237,46 +8347,6 @@ impl App {
         .into()
     }
 
-    fn tab_base_label(&self, tab: &TabState, index: usize) -> String {
-        if let Some(custom) = &tab.label {
-            return custom.clone();
-        }
-        match tab.focused_pane().map(|p| p.kind) {
-            Some(PaneKind::Editor(did)) => self
-                .editors
-                .get(&did)
-                .map(EditorPane::display_title)
-                .unwrap_or_else(|| format!("Tab {}", index + 1)),
-            Some(PaneKind::Terminal(sid)) => self
-                .terminals
-                .get(&sid)
-                .map(|t| {
-                    if !t.screen.title.is_empty() {
-                        t.screen.title.clone()
-                    } else {
-                        Path::new(&t.launch.program)
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned()
-                    }
-                })
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("Tab {}", index + 1)),
-            None => format!("Tab {}", index + 1),
-        }
-    }
-
-    fn tab_label(&self, tab: &TabState, index: usize) -> String {
-        let base = self.tab_base_label(tab, index);
-        let count = tab.pane_count();
-        if count > 1 {
-            format!("{base} + {}", count - 1)
-        } else {
-            base
-        }
-    }
-
     fn view_tab_bar<'a>(
         &'a self,
         win: WindowId,
@@ -8285,195 +8355,28 @@ impl App {
     ) -> Element<'a, Message> {
         let p = &self.palette;
         let mantle = to_iced(p.mantle());
-        let bg_active = to_iced(p.background);
-        let surface = to_iced(p.surface());
         let border = to_iced(p.border());
-        let accent = to_iced(p.accent);
-        let fg = to_iced(p.foreground);
         let muted = to_iced(p.muted());
-        let warn = to_iced(p.ansi[3]);
-        let sel_bg = to_iced(p.selection);
-        let tab_drag = ui.and_then(|u| u.tab_drag.as_ref());
-        let drag_from_idx = tab_drag.and_then(|d| state.tabs.iter().position(|t| t.id == d.tab_id));
-        let renaming = ui.and_then(|u| u.renaming_tab.as_ref());
-
-        let mut tabs_row = row![].spacing(0).height(Fill).align_y(iced::Center);
-        for (idx, tab) in state.tabs.iter().enumerate() {
-            let active = state.active_tab == Some(tab.id);
-            let dirty = self.tab_has_dirty_docs(tab);
-            let hibernated = !active && self.tab_is_hibernated(tab);
-            let is_renaming = renaming.is_some_and(|r| r.tab_id == tab.id);
-            let label = truncate_tab_label(&self.tab_label(tab, idx), 22);
-            let display_chars = if let Some(r) = renaming
-                && is_renaming
-            {
-                r.draft.chars().count().max(10)
-            } else {
-                label.chars().count()
-            };
-            let tab_width = (display_chars as f32 * 8.0
-                + if dirty || hibernated { 74.0 } else { 58.0 })
-            .clamp(116.0, 232.0);
-            let label_color = if active { fg } else { muted };
-            let tab_bg = if active { bg_active } else { mantle };
-            let top_bar_color = if active {
-                accent
-            } else {
-                iced::Color::TRANSPARENT
-            };
-            let bottom_bar_color = if active { bg_active } else { border };
-            let is_drag_source = tab_drag.is_some_and(|d| d.tab_id == tab.id);
-            let is_active_drag = tab_drag.is_some_and(|d| d.active);
-            let drop_indicator = if let Some(d) = tab_drag
-                && d.active
-                && d.target_index == Some(idx)
-                && drag_from_idx.is_some_and(|from| from != idx)
-            {
-                let edge = if drag_from_idx.is_some_and(|from| from < idx) {
-                    DropEdge::Right
-                } else {
-                    DropEdge::Left
-                };
-                Some((edge, accent))
-            } else {
-                None
-            };
-
-            let top_accent = container(space::horizontal())
-                .width(Fill)
-                .height(Length::Fixed(2.0))
-                .style(move |_| container::Style {
-                    background: Some(top_bar_color.into()),
-                    ..Default::default()
-                });
-
-            let bottom_seam = container(space::horizontal())
-                .width(Fill)
-                .height(Length::Fixed(1.0))
-                .style(move |_| container::Style {
-                    background: Some(bottom_bar_color.into()),
-                    ..Default::default()
-                });
-
-            let center_el: Element<'_, Message> = if let Some(r) = renaming
-                && is_renaming
-            {
-                let text_bg = if r.select_all && !r.draft.is_empty() {
-                    Some(sel_bg.into())
-                } else {
-                    None
-                };
-                let draft_display = format!("{}▏", r.draft);
-                container(
-                    container(
-                        text(draft_display)
-                            .size(12)
-                            .color(fg)
-                            .wrapping(iced::advanced::text::Wrapping::None),
-                    )
-                    .padding([2, 4])
-                    .style(move |_| container::Style {
-                        background: text_bg,
-                        border: iced::Border {
-                            radius: 2.0.into(),
-                            ..Default::default()
-                        },
-                        ..Default::default()
-                    }),
-                )
-                .width(Fill)
-                .height(Fill)
-                .padding([3, 8])
-                .align_y(iced::Center)
-                .style(move |_| container::Style {
-                    background: Some(bg_active.into()),
-                    border: iced::Border {
-                        color: accent,
-                        width: 1.0,
-                        radius: 4.0.into(),
-                    },
-                    ..Default::default()
-                })
-                .into()
-            } else {
-                let mut title_row = row![].spacing(6).align_y(iced::Center);
-                if dirty {
-                    title_row = title_row.push(text("●").size(9).color(warn));
-                } else if hibernated {
-                    title_row = title_row.push(text("☾").size(11).color(muted));
-                }
-                title_row = title_row.push(
-                    text(label)
-                        .size(13)
-                        .color(label_color)
-                        .wrapping(iced::advanced::text::Wrapping::None),
-                );
-                let tid = tab.id;
-                DragTile::new(
-                    container(title_row)
-                        .width(Fill)
-                        .height(Fill)
-                        .padding([0, 12])
-                        .align_y(iced::Center),
-                )
-                .width(Fill)
-                .height(Fill)
-                .hover_bg((!active).then_some(surface))
-                .on_press(move |pos| Message::TabDragPress(win, tid, pos))
-                .on_right_press(move |pos| {
-                    Message::OpenContextMenu(win, pos, ContextMenuKind::TabBar { tab: Some(tid) })
-                })
-                .on_double_click(Message::StartRenameTab(win, tid))
-                .drag_context(
-                    tab_drag.map(|d| d.start_pos),
-                    is_drag_source,
-                    move |pos| Message::TabDragHover(win, idx, pos),
-                    Message::TabDragEnd(win),
-                )
-                .dimmed(
-                    (is_drag_source && is_active_drag).then_some(iced::Color { a: 0.45, ..mantle }),
-                )
-                .drop_indicator(drop_indicator)
-                .into()
-            };
-
-            let tab_body = row![
-                center_el,
-                button(
-                    container(text("×").size(13).color(muted))
-                        .height(Fill)
-                        .align_y(iced::Center),
-                )
-                .style(button::text)
-                .height(Fill)
-                .padding([0, 10])
-                .on_press(Message::CloseTab(win, tab.id)),
-            ]
-            .width(Fill)
-            .height(Fill)
-            .align_y(iced::Center);
-
-            let right_sep = container(space::vertical())
+        let v_sep = || {
+            container(space::vertical())
                 .width(Length::Fixed(1.0))
                 .height(Fill)
                 .style(move |_| container::Style {
                     background: Some(border.into()),
                     ..Default::default()
-                });
+                })
+        };
 
-            let tab_cell = row![
-                container(column![top_accent, tab_body, bottom_seam].height(Fill))
-                    .width(Length::Fixed(tab_width))
-                    .height(Fill)
-                    .style(move |_| container::Style {
-                        background: Some(tab_bg.into()),
-                        ..Default::default()
-                    }),
-                right_sep,
-            ]
-            .height(Fill);
-
-            tabs_row = tabs_row.push(tab_cell);
+        let mut tabs_row = row![].spacing(0).height(Fill).align_y(iced::Center);
+        let width = ui.map_or(1000.0, |u| u.window_size.width);
+        let active = state
+            .tabs
+            .iter()
+            .position(|t| Some(t.id) == state.active_tab)
+            .unwrap_or(0);
+        let (visible, max_width) = visible_tabs(width, state.tabs.len(), active);
+        for cell in self.view_tab_cells(win, state, ui, visible.clone(), max_width) {
+            tabs_row = tabs_row.push(row![cell, v_sep()].height(Fill));
         }
 
         let filler = mouse_area(
@@ -8498,63 +8401,75 @@ impl App {
             ContextMenuKind::TabBar { tab: None },
         ));
 
-        let v_sep = || {
-            container(space::vertical())
-                .width(Length::Fixed(1.0))
-                .height(Fill)
-                .style(move |_| container::Style {
-                    background: Some(border.into()),
-                    ..Default::default()
-                })
-        };
-
-        let right_btn = |sym: &'static str, width: f32, msg: Message| {
-            column![
+        let tool = |label: &'static str, tip: &'static str, action: Option<Message>| {
+            styled_tooltip(
                 button(
-                    container(text(sym).size(15).color(muted))
-                        .width(Fill)
-                        .height(Fill)
-                        .center(Fill),
+                    container(text(label).size(18).color(if action.is_some() {
+                        muted
+                    } else {
+                        border
+                    }))
+                    .center(Fill),
                 )
-                .width(Length::Fixed(width))
+                .width(32)
                 .height(Fill)
                 .padding(0)
-                .style(move |_, status| button::Style {
-                    background: if matches!(
-                        status,
-                        button::Status::Hovered | button::Status::Pressed
-                    ) {
-                        Some(surface.into())
-                    } else {
-                        None
-                    },
-                    text_color: muted,
-                    border: iced::Border::default(),
-                    shadow: iced::Shadow::default(),
-                    snap: true,
-                })
-                .on_press(msg),
-                container(space::horizontal())
-                    .width(Length::Fixed(width))
-                    .height(Length::Fixed(1.0))
-                    .style(move |_| container::Style {
-                        background: Some(border.into()),
-                        ..Default::default()
-                    }),
-            ]
-            .height(Fill)
+                .style(tab_bar_btn(*p))
+                .on_press_maybe(action),
+                tip,
+                TooltipPosition::Bottom,
+                *p,
+            )
         };
-
+        let mut strip = row![tabs_row, filler, v_sep()]
+            .height(Fill)
+            .align_y(iced::Center);
+        if visible.len() < state.tabs.len() {
+            let previous = visible
+                .start
+                .checked_sub(1)
+                .map(|i| Message::SelectTab(win, state.tabs[i].id));
+            let next = state
+                .tabs
+                .get(visible.end)
+                .map(|tab| Message::SelectTab(win, tab.id));
+            strip = strip
+                .push(tool("‹", "Show previous tabs", previous))
+                .push(tool("›", "Show next tabs", next))
+                .push(v_sep());
+        }
+        let picker = styled_tooltip(
+            button(
+                container(
+                    text(format!("Tabs  {}", state.tabs.len()))
+                        .size(12)
+                        .color(muted),
+                )
+                .center(Fill),
+            )
+            .width(64)
+            .height(Fill)
+            .padding(0)
+            .style(tab_bar_btn(*p))
+            .on_press(Message::TogglePalette(win, PaletteMode::Tabs)),
+            self.keymap
+                .shortcut_for("command-palette:tabs")
+                .map_or_else(
+                    || "Find an open tab or pane".to_owned(),
+                    |keys| format!("Find an open tab or pane ({keys})"),
+                ),
+            TooltipPosition::Bottom,
+            *p,
+        );
         container(
-            row![
-                tabs_row,
-                filler,
-                v_sep(),
-                right_btn("+", 34.0, Message::NewTab(win)),
-                v_sep(),
-                right_btn("▾", 26.0, Message::ToggleSidebar),
-            ]
-            .height(Fill),
+            strip
+                .push(tool(
+                    "+",
+                    "New tab (Ctrl+Shift+T)",
+                    Some(Message::NewTab(win)),
+                ))
+                .push(v_sep())
+                .push(picker),
         )
         .width(Fill)
         .height(Length::Fixed(36.0))
@@ -9007,336 +8922,157 @@ impl App {
         }
 
         let hibernated = self.hibernated_count(win);
+        let width = ui.map_or(1000.0, |u| u.window_size.width);
+        let close = || {
+            button("×")
+                .style(button::text)
+                .on_press(Message::CloseBar(win))
+        };
+        let prompt = |label: iced::widget::Text<'a>,
+                      value: String,
+                      hint: iced::widget::Text<'a>,
+                      error: Option<&'a str>| {
+            let info = match error {
+                Some(err) => text(err).color(to_iced(p.ansi[1])),
+                None => hint.color(to_iced(p.muted())),
+            };
+            row![
+                label.size(13),
+                text(value).font(Font::MONOSPACE).size(14),
+                space::horizontal(),
+                info.size(12),
+                close(),
+            ]
+        };
+        let title = |label: &'static str| text(label).color(to_iced(p.accent));
         let status = match ui.map(|u| &u.bar) {
-            Some(BottomBar::Find { query, error }) => {
-                let tail: String = query
-                    .chars()
-                    .rev()
-                    .take(36)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                row![
-                    text("Find  .*").size(13).color(to_iced(p.accent)),
-                    text(format!("{tail}│")).font(Font::MONOSPACE).size(14),
-                    space::horizontal(),
-                    text(error.as_deref().unwrap_or("")).size(12),
-                    button("↑")
-                        .style(button::text)
-                        .on_press(Message::NextMatch(win, true)),
-                    button("↓")
-                        .style(button::text)
-                        .on_press(Message::NextMatch(win, false)),
-                    button("×")
-                        .style(button::text)
-                        .on_press(Message::CloseBar(win)),
-                ]
-            }
-            Some(BottomBar::OpenFile { input, error }) => {
-                let tail: String = input
-                    .chars()
-                    .rev()
-                    .take(48)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                row![
-                    text("Open file").size(13).color(to_iced(p.ansi[4])),
-                    text(format!("{tail}│")).font(Font::MONOSPACE).size(14),
-                    space::horizontal(),
-                    text(error.as_deref().unwrap_or("Enter path relative to cwd"))
-                        .size(12)
-                        .color(if error.is_some() {
-                            to_iced(p.ansi[1])
-                        } else {
-                            to_iced(p.muted())
-                        }),
-                    button("×")
-                        .style(button::text)
-                        .on_press(Message::CloseBar(win)),
-                ]
-            }
-            Some(BottomBar::SaveWorkspace { input, error }) => {
-                let tail: String = input
-                    .chars()
-                    .rev()
-                    .take(40)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                row![
-                    text("Save workspace as").size(13).color(to_iced(p.accent)),
-                    text(format!("{tail}│")).font(Font::MONOSPACE).size(14),
-                    space::horizontal(),
-                    text(
-                        error
-                            .as_deref()
-                            .unwrap_or("Enter unique name and press Enter")
-                    )
-                    .size(12)
-                    .color(if error.is_some() {
-                        to_iced(p.ansi[1])
+            Some(BottomBar::Find { query, error }) => row![
+                title(
+                    if matches!(
+                        state.focused_pane().map(|p| p.kind),
+                        Some(PaneKind::Editor(_))
+                    ) {
+                        "Find"
                     } else {
-                        to_iced(p.muted())
-                    }),
-                    button("×")
-                        .style(button::text)
-                        .on_press(Message::CloseBar(win)),
-                ]
-            }
-            Some(BottomBar::AddProfile { input, error }) => {
-                let tail: String = input
-                    .chars()
-                    .rev()
-                    .take(44)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                row![
-                    text("New profile").size(13).color(to_iced(p.accent)),
-                    text(format!("{tail}│")).font(Font::MONOSPACE).size(14),
-                    space::horizontal(),
-                    text(error.as_deref().unwrap_or("Format: name | program [args]"))
-                        .size(12)
-                        .color(if error.is_some() {
-                            to_iced(p.ansi[1])
-                        } else {
-                            to_iced(p.muted())
-                        }),
-                    button("×")
-                        .style(button::text)
-                        .on_press(Message::CloseBar(win)),
-                ]
-            }
-            Some(BottomBar::AddSnippet { input, error }) => {
-                let tail: String = input
-                    .chars()
-                    .rev()
-                    .take(44)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                row![
-                    text("New snippet").size(13).color(to_iced(p.accent)),
-                    text(format!("{tail}│")).font(Font::MONOSPACE).size(14),
-                    space::horizontal(),
-                    text(
-                        error
-                            .as_deref()
-                            .unwrap_or("Format: name :: command (\\n for newline)")
-                    )
-                    .size(12)
-                    .color(if error.is_some() {
-                        to_iced(p.ansi[1])
-                    } else {
-                        to_iced(p.muted())
-                    }),
-                    button("×")
-                        .style(button::text)
-                        .on_press(Message::CloseBar(win)),
-                ]
-            }
-            Some(BottomBar::SearchHistory { query }) => {
-                let tail: String = query
-                    .chars()
-                    .rev()
-                    .take(40)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                row![
-                    text("History FTS5").size(13).color(to_iced(p.accent)),
-                    text(format!("{tail}│")).font(Font::MONOSPACE).size(14),
-                    space::horizontal(),
-                    text(format!("{} matches", self.history_sessions.len()))
-                        .size(12)
-                        .color(to_iced(p.muted())),
-                    button("×")
-                        .style(button::text)
-                        .on_press(Message::CloseBar(win)),
-                ]
-            }
-            Some(BottomBar::WorkspaceSearch { query }) => {
-                let tail: String = query
-                    .chars()
-                    .rev()
-                    .take(44)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                row![
-                    text("Search Workspace").size(13).color(to_iced(p.accent)),
-                    text(format!("{tail}│")).font(Font::MONOSPACE).size(14),
-                    space::horizontal(),
-                    text("Press Enter to search")
-                        .size(12)
-                        .color(to_iced(p.muted())),
-                    button("×")
-                        .style(button::text)
-                        .on_press(Message::CloseBar(win)),
-                ]
-            }
-            Some(BottomBar::GitCommit { message, error }) => {
-                let tail: String = message
-                    .chars()
-                    .rev()
-                    .take(44)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                row![
-                    text("Git Commit").size(13).color(to_iced(p.accent)),
-                    text(format!("{tail}│")).font(Font::MONOSPACE).size(14),
-                    space::horizontal(),
-                    text(
-                        error
-                            .as_deref()
-                            .unwrap_or("Enter commit message and press Enter")
-                    )
-                    .size(12)
-                    .color(if error.is_some() {
-                        to_iced(p.ansi[1])
-                    } else {
-                        to_iced(p.muted())
-                    }),
-                    button("×")
-                        .style(button::text)
-                        .on_press(Message::CloseBar(win)),
-                ]
-            }
-            Some(BottomBar::Replace { input, error }) => {
-                let tail: String = input
-                    .chars()
-                    .rev()
-                    .take(44)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                row![
-                    text("Replace").size(13).color(to_iced(p.accent)),
-                    text(format!("{tail}│")).font(Font::MONOSPACE).size(14),
-                    space::horizontal(),
-                    text(
-                        error
-                            .as_deref()
-                            .unwrap_or("find => replace (↵ next · Shift+↵ all)")
-                    )
-                    .size(12)
-                    .color(if error.is_some() {
-                        to_iced(p.ansi[1])
-                    } else {
-                        to_iced(p.muted())
-                    }),
-                    button("×")
-                        .style(button::text)
-                        .on_press(Message::CloseBar(win)),
-                ]
-            }
+                        "Find regex"
+                    }
+                )
+                .size(13),
+                text(prompt_tail(
+                    query,
+                    (((width - 280.0) / 9.0) as usize).clamp(8, 36)
+                ))
+                .font(Font::MONOSPACE)
+                .size(14),
+                space::horizontal(),
+                text(error.as_deref().unwrap_or(if width >= 940.0 {
+                    "Enter next  ·  Shift+Enter previous  ·  Esc close"
+                } else {
+                    ""
+                }))
+                .size(12)
+                .color(if error.is_some() {
+                    to_iced(p.ansi[1])
+                } else {
+                    to_iced(p.muted())
+                }),
+                button("↑")
+                    .style(button::text)
+                    .on_press(Message::NextMatch(win, true)),
+                button("↓")
+                    .style(button::text)
+                    .on_press(Message::NextMatch(win, false)),
+                close(),
+            ],
+            Some(BottomBar::OpenFile { input, error }) => prompt(
+                text("Open file").color(to_iced(p.ansi[4])),
+                prompt_tail(input, 48),
+                text("Enter path relative to cwd"),
+                error.as_deref(),
+            ),
+            Some(BottomBar::SaveWorkspace { input, error }) => prompt(
+                title("Save workspace as"),
+                prompt_tail(input, 40),
+                text("Enter unique name and press Enter"),
+                error.as_deref(),
+            ),
+            Some(BottomBar::AddProfile { input, error }) => prompt(
+                title("New profile"),
+                prompt_tail(input, 44),
+                text("Format: name | program [args]"),
+                error.as_deref(),
+            ),
+            Some(BottomBar::AddSnippet { input, error }) => prompt(
+                title("New snippet"),
+                prompt_tail(input, 44),
+                text("Format: name :: command (\\n for newline)"),
+                error.as_deref(),
+            ),
+            Some(BottomBar::SearchHistory { query }) => prompt(
+                title("History FTS5"),
+                prompt_tail(query, 40),
+                text(format!("{} matches", self.history_sessions.len())),
+                None,
+            ),
+            Some(BottomBar::WorkspaceSearch { query }) => prompt(
+                title("Search Workspace"),
+                prompt_tail(query, 44),
+                text("Press Enter to search"),
+                None,
+            ),
+            Some(BottomBar::GitCommit { message, error }) => prompt(
+                title("Git Commit"),
+                prompt_tail(message, 44),
+                text("Enter commit message and press Enter"),
+                error.as_deref(),
+            ),
+            Some(BottomBar::Replace { input, error }) => prompt(
+                title("Replace"),
+                prompt_tail(input, 44),
+                text("find => replace (↵ next · Shift+↵ all)"),
+                error.as_deref(),
+            ),
             Some(BottomBar::AddSshHost {
                 edit_id,
                 input,
                 error,
-            }) => {
-                let tail: String = input
-                    .chars()
-                    .rev()
-                    .take(48)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                row![
-                    text(if edit_id.is_some() {
-                        "Edit SSH host"
-                    } else {
-                        "Add SSH host"
-                    })
-                    .size(13)
-                    .color(to_iced(p.accent)),
-                    text(format!("{tail}│")).font(Font::MONOSPACE).size(14),
-                    space::horizontal(),
-                    text(
-                        error
-                            .as_deref()
-                            .unwrap_or("Name | user@host[:port] | key[:path] / agent / password")
-                    )
-                    .size(12)
-                    .color(if error.is_some() {
-                        to_iced(p.ansi[1])
-                    } else {
-                        to_iced(p.muted())
-                    }),
-                    button("×")
-                        .style(button::text)
-                        .on_press(Message::CloseBar(win)),
-                ]
-            }
+            }) => prompt(
+                title(if edit_id.is_some() {
+                    "Edit SSH host"
+                } else {
+                    "Add SSH host"
+                }),
+                prompt_tail(input, 48),
+                text("Name | user@host[:port] | key[:path] / agent / password"),
+                error.as_deref(),
+            ),
             Some(BottomBar::SshSecretPrompt {
-                host_id: _,
                 host_label,
                 kind,
                 save_to_keyring,
                 input,
                 error,
+                ..
             }) => {
-                let masked: String = "•".repeat(input.chars().count().min(32));
+                let masked = "•".repeat(input.chars().count().min(32));
                 let mode = if *save_to_keyring {
                     "Keyring (Tab: one-shot)"
                 } else {
                     "One-shot (Tab: keyring)"
                 };
-                row![
-                    text(format!("{} for {}", kind.as_str(), host_label))
-                        .size(13)
-                        .color(to_iced(p.accent)),
-                    text(format!("{masked}│")).font(Font::MONOSPACE).size(14),
-                    space::horizontal(),
-                    text(error.as_deref().unwrap_or(mode))
-                        .size(12)
-                        .color(if error.is_some() {
-                            to_iced(p.ansi[1])
-                        } else {
-                            to_iced(p.muted())
-                        }),
-                    button("×")
-                        .style(button::text)
-                        .on_press(Message::CloseBar(win)),
-                ]
+                prompt(
+                    text(format!("{} for {}", kind.as_str(), host_label)).color(to_iced(p.accent)),
+                    format!("{masked}│"),
+                    text(mode),
+                    error.as_deref(),
+                )
             }
-            Some(BottomBar::SftpUpload { input, error }) => {
-                let tail: String = input
-                    .chars()
-                    .rev()
-                    .take(48)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .rev()
-                    .collect();
-                row![
-                    text("SFTP upload").size(13).color(to_iced(p.accent)),
-                    text(format!("{tail}│")).font(Font::MONOSPACE).size(14),
-                    space::horizontal(),
-                    text(error.as_deref().unwrap_or("Local file path · ↵ upload"))
-                        .size(12)
-                        .color(if error.is_some() {
-                            to_iced(p.ansi[1])
-                        } else {
-                            to_iced(p.muted())
-                        }),
-                    button("×")
-                        .style(button::text)
-                        .on_press(Message::CloseBar(win)),
-                ]
-            }
+            Some(BottomBar::SftpUpload { input, error }) => prompt(
+                title("SFTP upload"),
+                prompt_tail(input, 48),
+                text("Local file path · ↵ upload"),
+                error.as_deref(),
+            ),
             _ => match state.focused_pane().map(|p| p.kind) {
                 Some(PaneKind::Editor(did)) => {
                     if let Some(ed) = self.editors.get(&did) {
@@ -9500,6 +9236,15 @@ impl App {
             });
         column![top_seam, bar].width(Fill).into()
     }
+}
+
+fn prompt_tail(input: &str, limit: usize) -> String {
+    let start = input
+        .char_indices()
+        .rev()
+        .nth(limit)
+        .map_or(0, |(i, c)| i + c.len_utf8());
+    format!("{}│", &input[start..])
 }
 
 fn parse_profile_prompt(raw: &str) -> Result<ShellProfile, String> {
@@ -9693,6 +9438,24 @@ fn format_git_diff_text(diff: &vet_workspace::GitDiff) -> String {
     out
 }
 
+/// Keep the active tab and the toolbar on screen without shifting tabs on each click.
+fn visible_tabs(width: f32, count: usize, active: usize) -> (std::ops::Range<usize>, f32) {
+    let available = width - 98.0; // New tab, tab picker and separators.
+    let overflow = count as f32 * 117.0 > available;
+    let room = if overflow {
+        available - 65.0
+    } else {
+        available
+    };
+    let capacity = ((room / 117.0).floor() as usize).max(1).min(count.max(1));
+    // Balance the groups so the last page isn't a lone tab on an empty strip.
+    let pages = count.max(1).div_ceil(capacity);
+    let capacity = count.max(1).div_ceil(pages);
+    let start = active.min(count.saturating_sub(1)) / capacity * capacity;
+    let width = (room / capacity as f32 - 1.0).floor().clamp(116.0, 232.0);
+    (start..(start + capacity).min(count), width)
+}
+
 fn truncate_tab_label(raw: &str, max_chars: usize) -> String {
     if raw.chars().count() <= max_chars {
         return raw.to_owned();
@@ -9756,6 +9519,83 @@ fn schedule_system_tick() -> Task<Message> {
         },
         |()| Message::SystemMonitorTick,
     )
+}
+
+fn is_interactive_local_shell(launch: &Launch, default_program: &OsStr) -> bool {
+    let has_non_interactive_flag = launch.args.iter().any(|arg| {
+        let s = arg.to_string_lossy();
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "-c" | "/c" | "-command" | "-file" | "-encodedcommand"
+        )
+    });
+    if has_non_interactive_flag {
+        return false;
+    }
+    if launch.program == default_program {
+        return true;
+    }
+    let shell = Path::new(&launch.program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(
+        shell.as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ash"
+            | "ksh"
+            | "mksh"
+            | "tcsh"
+            | "csh"
+            | "nu"
+            | "nu.exe"
+            | "elvish"
+            | "ion"
+            | "xonsh"
+            | "pwsh"
+            | "pwsh.exe"
+            | "powershell"
+            | "powershell.exe"
+            | "cmd"
+            | "cmd.exe"
+    )
+}
+
+fn format_cd_command(program: &OsStr, dir: &Path) -> Option<String> {
+    let raw = dir.to_str()?;
+    if raw.is_empty() || raw.chars().any(|c| c == '\0' || c == '\r' || c == '\n') {
+        return None;
+    }
+    let shell = Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if matches!(
+        shell.as_str(),
+        "pwsh" | "pwsh.exe" | "powershell" | "powershell.exe"
+    ) {
+        let escaped = raw.replace('\'', "''");
+        Some(format!("Set-Location -LiteralPath '{escaped}'\r"))
+    } else if matches!(shell.as_str(), "cmd" | "cmd.exe") {
+        if raw.contains('"') || raw.contains('%') {
+            return None;
+        }
+        Some(format!("cd /d \"{raw}\"\r"))
+    } else if matches!(shell.as_str(), "nu" | "nu.exe") {
+        let escaped = raw.replace('\\', "\\\\").replace('"', "\\\"");
+        Some(format!("cd \"{escaped}\"\r"))
+    } else if shell == "fish" {
+        let escaped = raw.replace('\\', "\\\\").replace('\'', "\\'");
+        Some(format!("cd -- '{escaped}'\r"))
+    } else {
+        let escaped = raw.replace('\'', "'\\''");
+        Some(format!("cd -- '{escaped}'\r"))
+    }
 }
 
 /// Zero-size keyboard capture widget used on pending transfer destination windows.
@@ -9861,6 +9701,32 @@ mod tests {
     use tempfile::tempdir;
     use vet_core::builtin_theme;
 
+    fn key_ev(
+        key: Key,
+        physical_key: Physical,
+        modifiers: Modifiers,
+        text: Option<&str>,
+    ) -> keyboard::Event {
+        keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key,
+            location: keyboard::Location::Standard,
+            modifiers,
+            text: text.map(Into::into),
+            repeat: false,
+        }
+    }
+
+    fn press(key: Named) -> keyboard::Event {
+        key_ev(
+            Key::Named(key),
+            Physical::Unidentified(keyboard::key::NativeCode::Unidentified),
+            Modifiers::empty(),
+            None,
+        )
+    }
+
     fn test_app_with_file() -> (
         App,
         tempfile::TempDir,
@@ -9896,6 +9762,61 @@ mod tests {
             _ => panic!("expected editor pane"),
         };
         (app, dir, file, win, did, sid)
+    }
+
+    #[test]
+    fn prompt_edits_filter_controls_and_limit_unicode_by_character() {
+        let mut bar = BottomBar::SaveWorkspace {
+            input: "ä".repeat(62),
+            error: Some("invalid".into()),
+        };
+        bar.edit(BarEdit::Insert("\r\n🦀\t東京"));
+        let BottomBar::SaveWorkspace { input, error } = &bar else {
+            unreachable!()
+        };
+        assert_eq!(input.chars().count(), 64);
+        assert_eq!(prompt_tail(input, 2), "🦀東│");
+        assert!(error.is_none());
+        bar.set_error(Some("invalid".into()));
+        bar.edit(BarEdit::Backspace);
+        let BottomBar::SaveWorkspace { input, error } = &bar else {
+            unreachable!()
+        };
+        assert_eq!(prompt_tail(input, 2), "ä🦀│");
+        assert!(error.is_none());
+        assert_eq!(prompt_tail("", 40), "│");
+    }
+
+    #[test]
+    fn prompt_backspace_updates_live_search_without_editing_the_document() {
+        let (mut app, _dir, _, win, did, _) = test_app_with_file();
+        let before = app.editors[&did].doc.to_text();
+        let _ = app.update(Message::WorkspaceSearchPrompt(win));
+        app.insert_text(win, "αβ", true);
+        let _ = app.handle_key(win, press(Named::Backspace));
+        assert_eq!(app.windows_ui[&win].search.query, "α");
+        let _ = app.handle_key(win, press(Named::Escape));
+        assert_eq!(app.windows_ui[&win].bar, BottomBar::None);
+
+        let _ = app.update(Message::SearchHistoryPrompt(win));
+        app.insert_text(win, "abc", false);
+        let _ = app.handle_key(win, press(Named::Backspace));
+        assert_eq!(app.history_query, "ab");
+        let _ = app.handle_key(win, press(Named::Escape));
+
+        let _ = app.update(Message::Find(win));
+        app.insert_text(win, "mainx", false);
+        assert!(matches!(
+            app.windows_ui[&win].bar,
+            BottomBar::Find { error: Some(_), .. }
+        ));
+        let _ = app.handle_key(win, press(Named::Backspace));
+        assert!(matches!(
+            app.windows_ui[&win].bar,
+            BottomBar::Find { error: None, .. }
+        ));
+        let _ = app.handle_key(win, press(Named::F3));
+        assert_eq!(app.editors[&did].doc.to_text(), before);
     }
 
     #[test]
@@ -10124,6 +10045,271 @@ mod tests {
     }
 
     #[test]
+    fn tab_strip_keeps_active_tab_and_actions_in_bounds() {
+        for width in [400.0, 465.0, 700.0, 1000.0, 1920.0] {
+            for count in 1..=40 {
+                for active in 0..count {
+                    let (visible, cell) = visible_tabs(width, count, active);
+                    assert!(visible.contains(&active) && visible.end <= count);
+                    let toolbar = if visible.len() < count { 163.0 } else { 98.0 };
+                    assert!(
+                        cell >= 116.0 && (cell + 1.0) * visible.len() as f32 + toolbar <= width
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn palette_navigates_all_matches_and_keeps_empty_search_open() {
+        let (mut app, _dir, _, win, _, _) = test_app_with_file();
+        app.windows_ui.get_mut(&win).unwrap().window_size = IcedSize::new(400.0, 300.0);
+        let _ = app.open_palette(win, PaletteMode::Commands);
+        let count = app.palette_items_for(win).len();
+        assert!(count > 12);
+        let selected = |app: &App| app.windows_ui[&win].palette.as_ref().unwrap().selected;
+        let _ = app.handle_key(win, press(Named::PageDown));
+        assert_eq!(selected(&app), 2);
+        let _ = app.handle_key(win, press(Named::End));
+        assert_eq!(selected(&app), count - 1);
+        let _ = app.handle_key(win, press(Named::ArrowDown));
+        assert_eq!(selected(&app), 0);
+        for _ in 0..4 {
+            let _ = app.update(Message::PaletteMove(win, PaletteMove::Wheel(0.25)));
+        }
+        assert_eq!(selected(&app), 1);
+        let _ = app.handle_palette_key(
+            win,
+            Key::Character("z"),
+            Modifiers::empty(),
+            Some("zzzzzzzz"),
+        );
+        let _ = app.handle_key(win, press(Named::Enter));
+        assert_eq!(selected(&app), 0);
+        assert!(app.palette_items_for(win).is_empty());
+        let _ = app.update(Message::PaletteClear(win));
+        assert_eq!(app.palette_items_for(win).len(), count);
+        let _ = app.open_palette(win, PaletteMode::Files);
+        let files = (0..40).map(|n| format!("sub/example{n}.rs")).collect();
+        let _ = app.update(Message::PaletteFilesScanned(
+            win,
+            app.windows_ui[&win].scan_id,
+            _dir.path().to_owned(),
+            files,
+        ));
+        assert_eq!(app.palette_items_for(win).len(), 40);
+        let _ = app.handle_key(win, press(Named::ArrowUp));
+        assert_eq!(selected(&app), 39);
+    }
+
+    #[test]
+    fn tab_picker_selects_by_title_and_number_in_the_current_window() {
+        let (mut app, _dir, _, win, _, _) = test_app_with_file();
+        let first = app.workspace.window(win).unwrap().active_tab.unwrap();
+        app.workspace.rename_tab(win, first, Some("İzmir".into()));
+        let _ = app.update(Message::NewTab(win));
+        let second = app.workspace.window(win).unwrap().active_tab.unwrap();
+        assert_ne!(first, second);
+        for (query, target) in [("izmir", first), ("2", second)] {
+            let _ = app.update(Message::TogglePalette(win, PaletteMode::Tabs));
+            let _ =
+                app.handle_palette_key(win, Key::Character(query), Modifiers::empty(), Some(query));
+            let _ = app.handle_key(win, press(Named::Enter));
+            assert_eq!(app.workspace.window(win).unwrap().active_tab, Some(target));
+            assert!(app.windows_ui[&win].palette.is_none());
+        }
+    }
+
+    #[test]
+    fn switcher_distinguishes_project_folders_and_preserves_renamed_tabs() {
+        let (mut app, dir, _, win, _, sid) = test_app_with_file();
+        let term = app.terminals.get_mut(&sid).unwrap();
+        term.launch.program = "bash".into();
+        term.screen.title = "Bash".into();
+        term.launch.cwd = dir.path().join("Atlas/src");
+        let first = term.navigation_title(&term.launch.cwd, true);
+        let second = term.navigation_title(&dir.path().join("Orion/src"), true);
+        assert!(first.contains("Atlas"));
+        assert!(second.contains("Orion"));
+        let tab = app.workspace.window(win).unwrap().active_tab.unwrap();
+        app.workspace.rename_tab(win, tab, Some("Project X".into()));
+        let mut panes = app.pane_entries(win);
+        assert!(panes.iter().all(|pane| pane.title.starts_with("Project X")));
+        let shell = panes
+            .iter_mut()
+            .find(|pane| matches!(pane.status, PaneStatus::Terminal { .. }))
+            .unwrap();
+        shell.status = PaneStatus::Terminal {
+            running: true,
+            job: Some("test-runner".into()),
+        };
+        assert!(shell.score("test-runner").is_some());
+    }
+
+    #[test]
+    fn switcher_finds_split_panes_by_folder_shell_and_unsaved_file() {
+        let (mut app, dir, _, win, did, sid) = test_app_with_file();
+        let editor = app.focused_pane(win).unwrap().id;
+        app.editors
+            .get_mut(&did)
+            .unwrap()
+            .doc
+            .insert_text("// pending");
+        let term = app.terminals.get_mut(&sid).unwrap();
+        term.launch.cwd = dir.path().join("engine-room");
+        term.launch.program = "my-shell".into();
+        term.screen.title = "Build".into();
+        let _ = app.update(Message::NewTab(win));
+        let shortcut = || {
+            key_ev(
+                Key::Character("o".into()),
+                Physical::Code(Code::KeyO),
+                Modifiers::CTRL | Modifiers::SHIFT,
+                None,
+            )
+        };
+        let _ = app.handle_key(win, shortcut());
+        let panes = &app.windows_ui[&win].palette.as_ref().unwrap().panes;
+        assert_eq!(panes.len(), 3);
+        assert!(panes[0].current);
+        assert_eq!(panes[1].id, editor);
+        assert!(matches!(
+            panes[1].status,
+            PaneStatus::Editor { dirty: true }
+        ));
+        let terminal = panes[2].id;
+        for q in ["engine-room", "my-shell", "Build", "1.1"] {
+            let _ = app.update(Message::PaletteClear(win));
+            let _ = app.handle_palette_key(win, Key::Character(q), Modifiers::empty(), Some(q));
+            assert!(
+                matches!(app.palette_items_for(win).first(), Some(PaletteItem::Pane(p)) if p.id == terminal)
+            );
+        }
+        let _ = app.handle_key(win, press(Named::Enter));
+        assert_eq!(app.focused_pane(win).unwrap().kind, PaneKind::Terminal(sid));
+        let _ = app.handle_key(win, shortcut());
+        let _ = app.handle_palette_key(
+            win,
+            Key::Character("n"),
+            Modifiers::empty(),
+            Some("notes.rs"),
+        );
+        let _ = app.handle_key(win, press(Named::Enter));
+        assert_eq!(app.focused_pane(win).unwrap().id, editor);
+        assert!(app.editors[&did].doc.is_dirty());
+    }
+
+    #[test]
+    fn switcher_keeps_recent_order_and_completes_identical_titles_without_losing_focus() {
+        let (mut app, _dir, _, win, _, _) = test_app_with_file();
+        let first = app.workspace.window(win).unwrap().active_tab.unwrap();
+        let _ = app.update(Message::NewTab(win));
+        let _ = app.update(Message::NewTab(win));
+        let _ = app.update(Message::SelectTab(win, first));
+        let _ = app.open_palette(win, PaletteMode::Tabs);
+        let entries = &app.windows_ui[&win].palette.as_ref().unwrap().panes;
+        assert_eq!(
+            entries.iter().map(|p| p.tab).collect::<Vec<_>>(),
+            [1, 1, 3, 2]
+        );
+        let target = entries[3].id;
+        let _ = app.handle_key(win, press(Named::End));
+        let _ = app.handle_key(win, press(Named::Tab));
+        let _ = app.handle_key(win, press(Named::Enter));
+        assert_eq!(app.focused_pane(win).unwrap().id, target);
+    }
+
+    #[test]
+    fn quick_open_resolves_terminal_editor_and_remote_contexts() {
+        let (mut app, dir, _, win, did, sid) = test_app_with_file();
+        let repo = dir.path().join("worktree");
+        let package = repo.join("engine");
+        let src = package.join("src");
+        fs::create_dir_all(&src).unwrap();
+        assert_eq!(project_root(&src), src);
+        fs::write(package.join("Cargo.toml"), "").unwrap();
+        assert_eq!(project_root(&src), package);
+        fs::write(repo.join(".git"), "gitdir: elsewhere").unwrap();
+        app.editors
+            .get_mut(&did)
+            .unwrap()
+            .doc
+            .set_path(src.join("lib.rs"));
+        assert_eq!(project_root(&app.quick_open_start(win)), repo);
+        let term_dir = dir.path().join("another");
+        app.terminals.get_mut(&sid).unwrap().launch.cwd = term_dir.clone();
+        app.editors.get_mut(&did).unwrap().remote = Some(RemoteDocTarget {
+            host_id: "host".into(),
+            host_label: "Remote".into(),
+            connection_id: 1,
+            remote_path: "/remote/lib.rs".into(),
+        });
+        assert_eq!(app.quick_open_start(win), term_dir);
+        let terminal = app.workspace.window(win).unwrap().all_panes()[0].id;
+        let _ = app.update(Message::FocusPane(win, terminal));
+        assert_eq!(app.quick_open_start(win), term_dir);
+    }
+
+    #[test]
+    fn quick_open_rejects_late_scans_and_keeps_same_named_files_separate() {
+        let (mut app, dir, _, win, _, _) = test_app_with_file();
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        for project in [&a, &b] {
+            fs::create_dir(project).unwrap();
+            fs::write(project.join("same.txt"), "demo").unwrap();
+        }
+        app.recent_files
+            .record(a.join("same.txt").to_string_lossy().into_owned());
+        let _ = app.open_palette(win, PaletteMode::Files);
+        let stale = app.windows_ui[&win].scan_id;
+        let _ = app.update(Message::PaletteClose(win));
+        let _ = app.open_palette(win, PaletteMode::Files);
+        let current = app.windows_ui[&win].scan_id;
+        let _ = app.update(Message::PaletteFilesScanned(
+            win,
+            current,
+            b.clone(),
+            scan_workspace_files(&b),
+        ));
+        let _ = app.update(Message::PaletteFilesScanned(
+            win,
+            stale,
+            a.clone(),
+            scan_workspace_files(&a),
+        ));
+        assert_eq!(
+            app.windows_ui[&win].palette.as_ref().unwrap().root.as_ref(),
+            Some(&b)
+        );
+        assert!(matches!(
+            app.palette_items_for(win).as_slice(),
+            [PaletteItem::File { recent: false, .. }]
+        ));
+        let _ = app.handle_key(win, press(Named::Enter));
+        assert!(
+            app.editors
+                .values()
+                .any(|e| e.doc.path() == Some(b.join("same.txt").as_path()))
+        );
+        assert_eq!(Path::new(&app.recent_files.items()[0]), b.join("same.txt"));
+    }
+
+    #[test]
+    fn workspace_browser_reveals_entries_beyond_the_first_batch() {
+        let (mut app, dir, _, win, _, _) = test_app_with_file();
+        for n in 0..90 {
+            fs::write(dir.path().join(format!("item-{n}")), "").unwrap();
+        }
+        let _ = app.update(Message::WorkspaceFollowCwd(win));
+        let browser = &app.windows_ui[&win].browser;
+        assert!(browser.visible_entries < browser.entries.len());
+        let _ = app.update(Message::WorkspaceShowMore(win));
+        let browser = &app.windows_ui[&win].browser;
+        assert_eq!(browser.visible_entries, browser.entries.len());
+    }
+
+    #[test]
     fn palette_fuzzy_search_right_arrow_completion_recents_and_file_open() {
         let dir = tempdir().unwrap();
         let sub = dir.path().join("src");
@@ -10178,11 +10364,19 @@ mod tests {
         // Open Quick Open Files, supply scanned files, fuzzy-filter, and open src/notes.rs.
         let _ = app.execute_command(win, Command::TogglePaletteFiles);
         let scanned = scan_workspace_files(dir.path());
-        let _ = app.update(Message::PaletteFilesScanned(win, scanned));
+        let _ = app.update(Message::PaletteFilesScanned(
+            win,
+            app.windows_ui[&win].scan_id,
+            dir.path().to_owned(),
+            scanned,
+        ));
         let _ = app.handle_palette_key(win, Key::Character("n"), Modifiers::empty(), Some("notes"));
         let _ = app.handle_palette_key(win, Key::Named(Named::Enter), Modifiers::empty(), None);
         assert_eq!(app.editors.len(), 1);
-        assert_eq!(app.recent_files.items()[0], "src/notes.rs");
+        assert_eq!(
+            Path::new(&app.recent_files.items()[0]),
+            sub.join("notes.rs")
+        );
     }
 
     #[test]
@@ -10575,20 +10769,7 @@ mod tests {
         // Save named workspace "dev" via bottom bar prompt.
         let _ = app.execute_command(win, Command::SaveNamedWorkspace);
         app.insert_text(win, "dev", false);
-        let _ = app.handle_key(
-            win,
-            keyboard::Event::KeyPressed {
-                key: Key::Named(Named::Enter),
-                modified_key: Key::Named(Named::Enter),
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers: Modifiers::empty(),
-                text: None,
-                repeat: false,
-            },
-        );
+        let _ = app.handle_key(win, press(Named::Enter));
         assert!(app.session_store.named_workspaces().contains_key("dev"));
 
         // Verify Command Palette exposes "Workspace: dev".
@@ -10637,22 +10818,10 @@ mod tests {
         });
         let win = app.workspace.window_ids()[0];
 
-        let press_enter = keyboard::Event::KeyPressed {
-            key: Key::Named(Named::Enter),
-            modified_key: Key::Named(Named::Enter),
-            physical_key: keyboard::key::Physical::Unidentified(
-                keyboard::key::NativeCode::Unidentified,
-            ),
-            location: keyboard::Location::Standard,
-            modifiers: Modifiers::empty(),
-            text: None,
-            repeat: false,
-        };
-
         // 1. Add a shell profile via BottomBar::AddProfile and launch it.
         let _ = app.update(Message::AddProfilePrompt(win));
         app.insert_text(win, "POSIX | /bin/sh -i", false);
-        let _ = app.handle_key(win, press_enter.clone());
+        let _ = app.handle_key(win, press(Named::Enter));
         assert_eq!(app.profile_store.profiles().len(), 1);
         let prof_id = app.profile_store.profiles()[0].id.clone();
         let _ = app.update(Message::LaunchShellProfile(win, prof_id));
@@ -10667,7 +10836,7 @@ mod tests {
         let _ = app.update(Message::SelectTab(win, t1));
         let _ = app.update(Message::AddSnippetPrompt(win));
         app.insert_text(win, "Banner :: // line1\\n// line2\\n", false);
-        let _ = app.handle_key(win, press_enter);
+        let _ = app.handle_key(win, press(Named::Enter));
         assert_eq!(app.snippet_store.snippets().len(), 1);
         let snip_id = app.snippet_store.snippets()[0].id.clone();
         let _ = app.update(Message::InjectSnippet(win, snip_id));
@@ -10692,11 +10861,19 @@ mod tests {
         let _ = app.update(Message::SelectSidebarPanel(win, "history".into()));
         assert_eq!(app.history_sessions.len(), 1);
         let _ = app.update(Message::ViewHistorySession(win, "s-hist".into()));
-        assert!(app.history_viewer.as_ref().unwrap().has_more);
-        assert_eq!(app.history_viewer.as_ref().unwrap().chunks.len(), 40);
+        assert!(app.history_viewer.as_ref().unwrap().page.has_more);
+        assert_eq!(app.history_viewer.as_ref().unwrap().page.chunks.len(), 40);
         let _ = app.update(Message::LoadOlderScrollback(win));
-        assert!(!app.history_viewer.as_ref().unwrap().has_more);
-        assert_eq!(app.history_viewer.as_ref().unwrap().chunks.len(), 50);
+        assert!(!app.history_viewer.as_ref().unwrap().page.has_more);
+        let viewer = app.history_viewer.as_ref().unwrap();
+        assert_eq!(viewer.page.chunks.len(), 50);
+        let expected: String = (1..=50).map(|i| format!("hist_entry_{i:02}\n")).collect();
+        assert_eq!(viewer.output(), expected);
+        let _ = app.update(Message::PromoteHistoryViewer(win, PreviewOpenMode::Modal));
+        assert_eq!(
+            app.windows_ui[&win].preview_modal.as_ref().unwrap().content,
+            expected
+        );
 
         let _ = app.execute_command(win, Command::ToggleHistoryLogging);
         assert!(!app.settings_store.current().history_logging_enabled);
@@ -10856,20 +11033,7 @@ mod tests {
         // Commit staged b[1].txt via BottomBar::GitCommit.
         let _ = app.execute_command(win, Command::GitCommitPrompt);
         app.insert_text(win, "Update bracketed file", false);
-        let _ = app.handle_key(
-            win,
-            keyboard::Event::KeyPressed {
-                key: Key::Named(Named::Enter),
-                modified_key: Key::Named(Named::Enter),
-                physical_key: keyboard::key::Physical::Unidentified(
-                    keyboard::key::NativeCode::Unidentified,
-                ),
-                location: keyboard::Location::Standard,
-                modifiers: Modifiers::empty(),
-                text: None,
-                repeat: false,
-            },
-        );
+        let _ = app.handle_key(win, press(Named::Enter));
         assert_eq!(app.windows_ui[&win].git.commits.len(), 2);
         assert_eq!(
             app.windows_ui[&win].git.commits[0].subject,
@@ -11019,18 +11183,6 @@ mod tests {
         app.keyring = Arc::clone(&keyring) as Arc<dyn KeyringBackend>;
         let win = app.workspace.window_ids()[0];
 
-        let press = |key: Key| keyboard::Event::KeyPressed {
-            key: key.clone(),
-            modified_key: key,
-            physical_key: keyboard::key::Physical::Unidentified(
-                keyboard::key::NativeCode::Unidentified,
-            ),
-            location: keyboard::Location::Standard,
-            modifiers: Modifiers::empty(),
-            text: None,
-            repeat: false,
-        };
-
         // 1. Open Connections panel and add a saved SSH host via BottomBar::AddSshHost.
         let _ = app.execute_command(win, Command::AddSshHostPrompt);
         assert_eq!(app.windows_ui[&win].sidebar_panel, "connections");
@@ -11039,7 +11191,7 @@ mod tests {
             "Prod | ops@127.0.0.1:2222 | key:~/.ssh/id_ed25519",
             false,
         );
-        let _ = app.handle_key(win, press(Key::Named(Named::Enter)));
+        let _ = app.handle_key(win, press(Named::Enter));
         assert_eq!(app.ssh_host_store.hosts().len(), 1);
         let host = app.ssh_host_store.hosts()[0].clone();
         assert_eq!(host.name, "Prod");
@@ -11053,7 +11205,7 @@ mod tests {
         // 2. Stage one-shot secret, then toggle Tab to store in OS keyring (and test locked keyring refusal).
         let _ = app.update(Message::RemotePromptSecret(win, host.id.clone()));
         app.insert_text(win, "temp-pass-1", false);
-        let _ = app.handle_key(win, press(Key::Named(Named::Enter)));
+        let _ = app.handle_key(win, press(Named::Enter));
         let taken = app
             .temp_secrets
             .take(
@@ -11068,15 +11220,15 @@ mod tests {
         // Locked keyring surfaces error without clearing prompt or writing plaintext.
         keyring.set_locked(true);
         let _ = app.update(Message::RemotePromptSecret(win, host.id.clone()));
-        let _ = app.handle_key(win, press(Key::Named(Named::Tab))); // switch to keyring mode
+        let _ = app.handle_key(win, press(Named::Tab)); // switch to keyring mode
         app.insert_text(win, "kr-pass-2", false);
-        let _ = app.handle_key(win, press(Key::Named(Named::Enter)));
+        let _ = app.handle_key(win, press(Named::Enter));
         assert!(matches!(
             app.windows_ui[&win].bar,
             BottomBar::SshSecretPrompt { error: Some(_), .. }
         ));
         keyring.set_locked(false);
-        let _ = app.handle_key(win, press(Key::Named(Named::Enter)));
+        let _ = app.handle_key(win, press(Named::Enter));
         assert_eq!(
             keyring
                 .lookup(&host.id, SecretKind::Passphrase)
@@ -11446,19 +11598,6 @@ mod tests {
         let (t1, t2, t3) = (tabs[0], tabs[1], tabs[2]);
         assert_eq!(app.workspace.window(win).unwrap().active_tab, Some(t3));
 
-        let key_ev =
-            |key: Key, physical_key: Physical, modifiers: Modifiers, text: Option<&str>| {
-                keyboard::Event::KeyPressed {
-                    key: key.clone(),
-                    modified_key: key,
-                    physical_key,
-                    location: keyboard::Location::Standard,
-                    modifiers,
-                    text: text.map(Into::into),
-                    repeat: false,
-                }
-            };
-
         // 1. Ctrl+Tab wraps forward t3 -> t1 -> t2, updating active_tab AND focused pane!
         let _ = app.handle_key(
             win,
@@ -11720,18 +11859,6 @@ mod tests {
         assert_eq!(app.workspace.window(w1).unwrap().active_tab, Some(t3));
 
         // 4. Inline tab rename: start, type, Enter commits; Escape cancels; blank resets to auto.
-        let key_ev =
-            |key: Key, physical_key: Physical, modifiers: Modifiers, text: Option<&str>| {
-                keyboard::Event::KeyPressed {
-                    key: key.clone(),
-                    modified_key: key,
-                    physical_key,
-                    location: keyboard::Location::Standard,
-                    modifiers,
-                    text: text.map(Into::into),
-                    repeat: false,
-                }
-            };
         let _ = app.update(Message::StartRenameTab(w1, t1));
         assert!(app.windows_ui[&w1].renaming_tab.is_some());
         // Pre-selected draft is replaced on first typed text.
@@ -12162,5 +12289,243 @@ mod tests {
         assert!(app.windows_ui[&win].context_menu.is_some());
         let _ = app.update(Message::GlobalEscape);
         assert!(app.windows_ui[&win].context_menu.is_none());
+    }
+
+    #[test]
+    fn workspace_folders_sync_with_active_terminal_tabs_and_split_panes() {
+        let dir = tempdir().unwrap();
+        let dir_a = dir.path().join("alpha");
+        let dir_b = dir.path().join("beta");
+        let dir_c = dir.path().join("gamma");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        fs::create_dir_all(&dir_c).unwrap();
+        fs::write(dir_a.join("a.txt"), "a").unwrap();
+        fs::write(dir_b.join("b.txt"), "b").unwrap();
+        fs::write(dir_c.join("c.txt"), "c").unwrap();
+        let canon_a = fs::canonicalize(&dir_a).unwrap();
+        let canon_b = fs::canonicalize(&dir_b).unwrap();
+        let canon_c = fs::canonicalize(&dir_c).unwrap();
+
+        let mut launch = Launch::local().unwrap();
+        launch.cwd = dir_a.clone();
+        let (mut app, _) = App::boot(BootConfig {
+            launch,
+            edit_paths: vec![],
+            close_on_exit: false,
+            max_active_override: Some(8),
+            config_path: dir.path().join("config.json5"),
+            data_path: dir.path().join("data"),
+            state_path: dir.path().join("state"),
+            has_cli_override: false,
+        });
+        let win = app.workspace.window_ids()[0];
+        let tab1 = app.workspace.window(win).unwrap().tabs[0].id;
+
+        // Open tab 2 pointing at dir_b.
+        let _ = app.update(Message::NewTab(win));
+        let tab2 = app.workspace.window(win).unwrap().active_tab.unwrap();
+        let sid2 = app.active_tab_terminal_id(win).unwrap();
+        app.terminals.get_mut(&sid2).unwrap().launch.cwd = dir_b.clone();
+
+        // Switching tabs navigates the workspace browser to each tab's terminal directory.
+        let _ = app.update(Message::SelectTab(win, tab1));
+        assert_eq!(app.windows_ui[&win].browser.current, canon_a);
+        assert!(
+            app.windows_ui[&win]
+                .browser
+                .entries
+                .iter()
+                .any(|e| e.name == "a.txt")
+        );
+
+        let _ = app.update(Message::SelectTab(win, tab2));
+        assert_eq!(app.windows_ui[&win].browser.current, canon_b);
+        assert!(
+            app.windows_ui[&win]
+                .browser
+                .entries
+                .iter()
+                .any(|e| e.name == "b.txt")
+        );
+
+        // Opening a standalone editor tab does not snap workspace back to tab 1.
+        let file_b = dir_b.join("b.txt").to_string_lossy().into_owned();
+        let _ = app.update(Message::OpenWorkspaceFile(win, file_b));
+        assert_eq!(app.windows_ui[&win].browser.current, canon_b);
+
+        // Split tab 2 with another terminal in dir_c and verify FocusPane + cycle_focus sync.
+        let _ = app.update(Message::SelectTab(win, tab2));
+        let pane_b = app.focused_pane(win).unwrap().id;
+        let _ = app.update(Message::SplitPane {
+            window: win,
+            target: pane_b,
+            direction: SplitDirection::Vertical,
+        });
+        let pane_c = app.focused_pane(win).unwrap().id;
+        let sid_c = app.active_tab_terminal_id(win).unwrap();
+        app.terminals.get_mut(&sid_c).unwrap().launch.cwd = dir_c.clone();
+
+        let _ = app.update(Message::FocusPane(win, pane_b));
+        assert_eq!(app.windows_ui[&win].browser.current, canon_b);
+        let _ = app.update(Message::FocusPane(win, pane_c));
+        assert_eq!(app.windows_ui[&win].browser.current, canon_c);
+        let _ = app.execute_command(win, Command::FocusNextPane);
+        assert_eq!(app.windows_ui[&win].browser.current, canon_b);
+
+        // WorkspaceGoUp can navigate above the initial root directory too.
+        let canon_parent = fs::canonicalize(dir.path()).unwrap();
+        let _ = app.update(Message::WorkspaceGoUp(win));
+        assert_eq!(app.windows_ui[&win].browser.current, canon_parent);
+        assert_eq!(app.windows_ui[&win].browser.root, canon_parent);
+    }
+
+    #[test]
+    fn format_cd_command_and_interactive_shell_detection() {
+        let dir = Path::new("/tmp/my 'quoted' dir");
+        assert_eq!(
+            format_cd_command(OsStr::new("/bin/bash"), dir).as_deref(),
+            Some("cd -- '/tmp/my '\\''quoted'\\'' dir'\r")
+        );
+        assert_eq!(
+            format_cd_command(OsStr::new("/usr/bin/fish"), Path::new("/tmp/a\\b'c")).as_deref(),
+            Some("cd -- '/tmp/a\\\\b\\'c'\r")
+        );
+        assert_eq!(
+            format_cd_command(OsStr::new("pwsh.exe"), Path::new("C:\\work\\o'reilly [1]"))
+                .as_deref(),
+            Some("Set-Location -LiteralPath 'C:\\work\\o''reilly [1]'\r")
+        );
+        assert_eq!(
+            format_cd_command(OsStr::new("cmd.exe"), Path::new("C:\\work\\proj")).as_deref(),
+            Some("cd /d \"C:\\work\\proj\"\r")
+        );
+        assert_eq!(
+            format_cd_command(OsStr::new("cmd.exe"), Path::new("C:\\work\\%USERPROFILE%")),
+            None
+        );
+        assert_eq!(
+            format_cd_command(OsStr::new("bash"), Path::new("/tmp/bad\nline")),
+            None
+        );
+
+        let default_prog = OsStr::new("/bin/bash");
+        let mut shell_launch = Launch::local().unwrap();
+        shell_launch.program = "/bin/zsh".into();
+        shell_launch.args.clear();
+        assert!(is_interactive_local_shell(&shell_launch, default_prog));
+
+        let mut ssh_launch = shell_launch.clone();
+        ssh_launch.program = "ssh".into();
+        assert!(!is_interactive_local_shell(&ssh_launch, default_prog));
+
+        let mut docker_launch = shell_launch.clone();
+        docker_launch.program = "docker".into();
+        assert!(!is_interactive_local_shell(&docker_launch, default_prog));
+
+        let mut oneshot = shell_launch.clone();
+        oneshot.args = vec!["-c".into(), "echo hi".into()];
+        assert!(!is_interactive_local_shell(&oneshot, default_prog));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn workspace_and_active_terminal_navigate_both_ways_with_live_pty() {
+        let dir = tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        let sub = proj.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let canon_dir = fs::canonicalize(dir.path()).unwrap();
+        let canon_proj = fs::canonicalize(&proj).unwrap();
+        let canon_sub = fs::canonicalize(&sub).unwrap();
+
+        let mut launch = Launch::local().unwrap();
+        launch.program = "/bin/sh".into();
+        launch.args = vec![];
+        launch.cwd = proj.clone();
+        let (mut app, _) = App::boot(BootConfig {
+            launch: launch.clone(),
+            edit_paths: vec![],
+            close_on_exit: false,
+            max_active_override: Some(8),
+            config_path: dir.path().join("config.json5"),
+            data_path: dir.path().join("data"),
+            state_path: dir.path().join("state"),
+            has_cli_override: false,
+        });
+        let win = app.workspace.window_ids()[0];
+        let sid = app.active_tab_terminal_id(win).unwrap();
+        let session = Session::spawn(&launch, Size::new(80, 24, 9, 20)).unwrap();
+        let pid = session.pid().expect("spawned /bin/sh has pid");
+        {
+            let term = app.terminals.get_mut(&sid).unwrap();
+            term.session = Some(session);
+            term.started = true;
+        }
+        let _ = app.update(Message::WorkspaceFollowCwd(win));
+        assert_eq!(app.windows_ui[&win].browser.current, canon_proj);
+
+        let wait_proc_cwd = |expected: &Path| -> bool {
+            for _ in 0..80 {
+                if let Ok(cur) = fs::read_link(format!("/proc/{pid}/cwd"))
+                    && fs::canonicalize(&cur).unwrap_or(cur) == expected
+                {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            false
+        };
+
+        // 1. Workspace -> Terminal: entering `sub` updates workspace and cd's the live shell.
+        let _ = app.update(Message::WorkspaceEnterDir(win, sub.clone()));
+        assert_eq!(app.windows_ui[&win].browser.current, canon_sub);
+        assert!(
+            wait_proc_cwd(&canon_sub),
+            "expected live shell to cd into {}",
+            canon_sub.display()
+        );
+
+        // 2. Workspace -> Terminal: going Up twice (proj, then parent dir above root) cd's shell.
+        let _ = app.update(Message::WorkspaceGoUp(win));
+        assert_eq!(app.windows_ui[&win].browser.current, canon_proj);
+        assert!(wait_proc_cwd(&canon_proj));
+
+        let _ = app.update(Message::WorkspaceGoUp(win));
+        assert_eq!(app.windows_ui[&win].browser.current, canon_dir);
+        assert!(wait_proc_cwd(&canon_dir));
+
+        // 3. Alt-screen guard: while terminal is in alt-screen, Workspace navigates without cd'ing.
+        app.terminals
+            .get_mut(&sid)
+            .unwrap()
+            .screen
+            .feed(b"\x1b[?1049h");
+        let _ = app.update(Message::WorkspaceEnterDir(win, proj.clone()));
+        assert_eq!(app.windows_ui[&win].browser.current, canon_proj);
+        assert_eq!(
+            app.windows_ui[&win].notice.as_deref(),
+            Some("Opened folder in Workspace · active terminal is busy")
+        );
+        std::thread::sleep(Duration::from_millis(80));
+        let cur = fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+        assert_eq!(fs::canonicalize(&cur).unwrap_or(cur), canon_dir);
+        app.terminals
+            .get_mut(&sid)
+            .unwrap()
+            .screen
+            .feed(b"\x1b[?1049l");
+
+        // 4. Terminal -> Workspace: running `cd` in the live shell updates Workspace on output.
+        app.terminals
+            .get_mut(&sid)
+            .unwrap()
+            .send(format!("cd -- '{}'\r", canon_sub.display()).into_bytes());
+        assert!(wait_proc_cwd(&canon_sub));
+        app.terminals.get_mut(&sid).unwrap().last_cwd = Some(canon_proj.clone());
+        let next_batch = app.terminals[&sid].session.as_ref().unwrap().next_batch();
+        let batch = iced::futures::executor::block_on(next_batch);
+        let _ = app.update(Message::Received(sid, batch));
+        assert_eq!(app.windows_ui[&win].browser.current, canon_sub);
     }
 }

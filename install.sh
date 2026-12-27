@@ -18,7 +18,7 @@ echo -e "${BLUE}=== Vet (Very Easy Terminal) installer ===${NC}"
 # Repository metadata
 REPO_OWNER="dawiisss"
 REPO_NAME="vet"
-FALLBACK_VERSION="2.0.0"
+FALLBACK_VERSION="2.1.0"
 
 fetch_text() {
   local url="$1"

@@ -6,6 +6,7 @@ mod command;
 mod fuzzy;
 mod hibernation;
 mod ids;
+pub mod sha256;
 mod split;
 mod theme;
 mod workspace;

@@ -132,7 +132,8 @@ impl ThemePalette {
 
     /// Muted secondary label / comment colour.
     pub fn muted(&self) -> RgbColor {
-        self.background.blend(self.foreground, 0.52)
+        self.background
+            .blend(self.foreground, if self.is_light() { 0.79 } else { 0.70 })
     }
 
     /// Resolve an alacritty / xterm palette index (0..=268) against this theme.

@@ -86,7 +86,15 @@ Automatically discovers runnable project tasks without executing untrusted proje
 * **Snippets and Clipboard History**: Store reusable multiline command snippets for one-click terminal injection, and browse/paste from deduplicated clipboard history.
 
 ### 11. Themes, Command Palette, and Quick Open
-Press `Ctrl+Shift+P` for the Command Palette or `Ctrl+P` for fuzzy Quick Open across workspace files — complete with right-arrow ghost-text completion, recent commands/files, and keyboard navigation. Open Settings (`Ctrl+,`) to switch between all 20 built-in palettes, edit custom colors live, adjust fonts/cursor/renderer preferences, or inspect and override keybindings.
+Press `Ctrl+Shift+P` for the Command Palette. Switch between **Commands**, **Quick Open** and **Tabs & panes** at the top.
+
+**Switch tabs and panes** with `Ctrl+Shift+O` or the **Tabs** button on the top tab bar. The current window's tabs appear in recent-use order, with the last focused pane first in each tab. Search by title, file, folder, shell or number. Enter `2` for the last focused pane in tab 2, or `2.1` for its first split. The list shows unsaved files, live terminals and, when available on Linux, foreground jobs at the time you open it.
+
+**Quick Open** (`Ctrl+P`) shows the folder it searches below the input. It starts from the focused local file's parent folder or the terminal's working directory. Vet uses the enclosing Git repository first, then the nearest recognized project manifest (such as `Cargo.toml`, `package.json` or `pyproject.toml`), then the starting folder. On systems without live shell directory detection, Vet uses the terminal's launch folder. Remote editors use local terminal context for Quick Open. Browse remote files through SFTP.
+
+Use the arrow keys to move through matches, `Page Up` and `Page Down` to move a page at a time, or `Home` and `End` to jump to the first or last match. Press `Tab` or the right arrow to accept a suggestion, `Ctrl+U` to clear the search, and `Enter` to run a command, open a file, or switch tabs.
+
+Open Settings (`Ctrl+,`) to switch between all 20 built-in palettes, edit custom colors live, adjust fonts/cursor/renderer preferences, or inspect and override keybindings.
 
 ### 12. Verified Updates and Safe Restart Protection
 Vet supports OpenSSH Ed25519 signed update manifest verification and SHA-256 artifact staging, automatically detects package-managed installations (`pacman`, `apt`, `dnf`, `winget`, `scoop`), and blocks update restarts whenever an editor has unsaved changes.
@@ -118,30 +126,30 @@ Download release binaries directly from the **[GitHub Releases](https://github.c
 
 * **AppImage (Universal — works on most Linux distros)**:
   ```bash
-  chmod +x vet-2.0.0-x86_64.AppImage
-  ./vet-2.0.0-x86_64.AppImage
+  chmod +x vet-2.1.0-x86_64.AppImage
+  ./vet-2.1.0-x86_64.AppImage
   ```
 * **Arch Linux (`.pkg.tar.zst`)**:
   ```bash
-  sudo pacman -U ./vet-2.0.0-1-x86_64.pkg.tar.zst
+  sudo pacman -U ./vet-2.1.0-1-x86_64.pkg.tar.zst
   ```
 * **Debian / Ubuntu (`.deb`)**:
   ```bash
-  sudo apt install ./vet_2.0.0_amd64.deb
+  sudo apt install ./vet_2.1.0_amd64.deb
   ```
 * **Fedora / RHEL (`.rpm`)**:
   ```bash
-  sudo dnf install ./vet-2.0.0-1.x86_64.rpm
+  sudo dnf install ./vet-2.1.0-1.x86_64.rpm
   ```
 * **Portable Archive (`.tar.gz`)**:
   ```bash
-  tar -xzf vet-2.0.0-linux-x86_64.tar.gz
-  ./vet-2.0.0-linux-x86_64/bin/vet
+  tar -xzf vet-2.1.0-linux-x86_64.tar.gz
+  ./vet-2.1.0-linux-x86_64/bin/vet
   ```
 
 #### Windows 10 and 11
 
-1. Download **`vet-2.0.0-windows-x86_64.zip`** from [GitHub Releases](https://github.com/dawiisss/vet/releases).
+1. Download **`vet-2.1.0-windows-x86_64.zip`** from [GitHub Releases](https://github.com/dawiisss/vet/releases).
 2. Extract the archive to any folder (for example, `C:\Users\<you>\Apps\Vet`).
 3. Run **`vet.exe`**.
 
@@ -164,7 +172,8 @@ All shortcuts can be customized in `config.json5` (including editor-only and ter
 | Shortcut | Description |
 | --- | --- |
 | `Ctrl+Shift+P` | Open Command Palette |
-| `Ctrl+P` | Quick Open Workspace Files |
+| `Ctrl+P` | Quick Open Project Files |
+| `Ctrl+Shift+O` | Switch Tabs and Panes |
 | `Ctrl+,` | Open Settings and Theme Customizer |
 | `Ctrl+B` | Toggle Sidebar |
 | `Ctrl+Shift+T` | Open New Tab |
@@ -233,7 +242,7 @@ To keep Vet fast, lightweight (~6–8 MiB), and free of bundled Chromium overhea
 
 Contributions to Vet are welcome! Please review our **[Contributing Guidelines](CONTRIBUTING.md)** for details on coding standards and submitting pull requests.
 
-* **[Changelog](CHANGELOG.md)**: Full release history from v1.x through v2.0.0.
+* **[Changelog](CHANGELOG.md)**: Full release history from v1.x through v2.1.0.
 * **[Security Policy](SECURITY.md)**: How to report security vulnerabilities responsibly.
 * **[Get Support](SUPPORT.md)**: Channels for questions, troubleshooting, and discussions.
 * **[Third-Party Acknowledgements](ACKNOWLEDGEMENTS.md)** and **[Full Notices](packaging/THIRD_PARTY_NOTICES.md)**: License credits for Vet's open-source dependencies.

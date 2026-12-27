@@ -6,7 +6,7 @@ $ErrorActionPreference = "Stop"
 
 $RepoOwner = "dawiisss"
 $RepoName = "vet"
-$FallbackVersion = "2.0.0"
+$FallbackVersion = "2.1.0"
 
 Write-Host "=== Vet (Very Easy Terminal) Windows Installer ===" -ForegroundColor Cyan
 
