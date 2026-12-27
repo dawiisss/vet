@@ -5,6 +5,7 @@ mod drag;
 mod editor_surface;
 mod icons;
 mod input;
+mod navigation;
 mod palette_ui;
 mod profile;
 mod surface;

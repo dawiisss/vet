@@ -1,8 +1,7 @@
 use crate::json5::{self, Json5Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -764,7 +763,7 @@ impl SessionStore {
             while let Ok(job) = rx.recv() {
                 match job {
                     WriterJob::Write { path, contents } => {
-                        let _ = atomic_write_private(&path, contents.as_bytes());
+                        let _ = crate::atomic_write_private(&path, contents.as_bytes(), "json.tmp");
                     }
                     WriterJob::Flush(done) => {
                         let _ = done.send(());
@@ -911,24 +910,4 @@ fn serialize_named_workspaces(map: &BTreeMap<String, WorkspaceSnapshot>) -> Stri
     }
     out.push_str("\n}\n");
     out
-}
-
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp).map_err(|e| e.to_string())?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_data())
-        .map_err(|e| e.to_string())?;
-    drop(file);
-    fs::rename(&tmp, path).map_err(|e| e.to_string())
 }

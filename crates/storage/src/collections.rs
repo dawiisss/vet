@@ -4,8 +4,7 @@ use crate::{
 };
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io::Write,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -144,7 +143,7 @@ impl ProfileStore {
 
     fn persist(&mut self) -> Result<(), String> {
         let json = serialize_profiles(&self.profiles);
-        atomic_write_private(&self.path, json.as_bytes())?;
+        crate::atomic_write_private(&self.path, json.as_bytes(), "json.tmp")?;
         self.last_error = None;
         self.corrupt_on_disk = false;
         Ok(())
@@ -401,7 +400,7 @@ impl SnippetStore {
 
     fn persist(&mut self) -> Result<(), String> {
         let json = serialize_snippets(&self.snippets);
-        atomic_write_private(&self.path, json.as_bytes())?;
+        crate::atomic_write_private(&self.path, json.as_bytes(), "json.tmp")?;
         self.last_error = None;
         Ok(())
     }
@@ -630,7 +629,7 @@ impl ClipboardStore {
 
     fn persist(&mut self) -> Result<(), String> {
         let json = serialize_clipboard(&self.entries);
-        match atomic_write_private(&self.path, json.as_bytes()) {
+        match crate::atomic_write_private(&self.path, json.as_bytes(), "json.tmp") {
             Ok(()) => {
                 self.last_error = None;
                 Ok(())
@@ -748,24 +747,4 @@ fn slug_id(name: &str) -> String {
     } else {
         trimmed.to_owned()
     }
-}
-
-fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create dir: {e}"))?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(&tmp).map_err(|e| format!("open temp: {e}"))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_data())
-        .map_err(|e| format!("write temp: {e}"))?;
-    drop(file);
-    fs::rename(&tmp, path).map_err(|e| format!("rename: {e}"))
 }

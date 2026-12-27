@@ -319,3 +319,41 @@ fn osc_999_edit_requests_parse_safely_across_chunks_and_reject_bad_payloads() {
     screen.feed(huge.as_bytes());
     assert!(screen.take_edit_requests().is_empty());
 }
+
+#[test]
+fn osc7_and_osc9_9_report_local_cwd_and_reject_remote_or_malformed_payloads() {
+    let mut screen = Screen::new(Size::new(80, 24, 9, 20));
+
+    // OSC 7 with empty host and percent-encoded space.
+    screen.feed(b"\x1b]7;file:///tmp/my%20project\x07");
+    assert_eq!(
+        screen.take_reported_cwd(),
+        Some(std::path::PathBuf::from("/tmp/my project"))
+    );
+    assert_eq!(screen.take_reported_cwd(), None);
+
+    // OSC 7 with localhost and ST terminator.
+    screen.feed(b"\x1b]7;file://localhost/var/tmp\x1b\\");
+    assert_eq!(
+        screen.take_reported_cwd(),
+        Some(std::path::PathBuf::from("/var/tmp"))
+    );
+
+    // OSC 7 from a foreign remote host must be ignored.
+    screen.feed(b"\x1b]7;file://remote-prod.example.invalid/etc\x07");
+    assert_eq!(screen.take_reported_cwd(), None);
+
+    // OSC 9;9 (Windows Terminal / ConPTY CWD sequence).
+    screen.feed(b"\x1b]9;9;/home/dev/work\x1b\\");
+    assert_eq!(
+        screen.take_reported_cwd(),
+        Some(std::path::PathBuf::from("/home/dev/work"))
+    );
+
+    // Control characters and oversized payloads are dropped.
+    screen.feed(b"\x1b]7;file:///tmp/bad%00path\x07");
+    screen.feed(b"\x1b]9;9;/tmp/bad\x7fpath\x07");
+    let huge = format!("\x1b]7;file:///{}\x07", "a".repeat(5000));
+    screen.feed(huge.as_bytes());
+    assert_eq!(screen.take_reported_cwd(), None);
+}

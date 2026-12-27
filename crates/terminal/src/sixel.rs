@@ -1,4 +1,5 @@
 use alacritty_terminal::vte::{Params, Perform};
+use std::path::PathBuf;
 
 pub const MAX_SIXEL_WIDTH: usize = 512;
 pub const MAX_SIXEL_HEIGHT: usize = 512;
@@ -6,6 +7,7 @@ pub const MAX_SIXEL_INPUT_BYTES: usize = 1024 * 1024;
 pub const MAX_IMAGES_PER_SCREEN: usize = 8;
 pub const MAX_SPANS_PER_IMAGE: usize = 16_384;
 const MAX_OSC_EDIT_PATH_BYTES: usize = 1000;
+const MAX_OSC_CWD_BYTES: usize = 4096;
 const MAX_PENDING_EDIT_REQUESTS: usize = 16;
 
 /// Validated edit request received via Vet's `OSC 999` terminal integration (`e` helper).
@@ -58,6 +60,7 @@ pub struct SixelObserver {
     next_id: u64,
     pub completed: Vec<DecodedSixel>,
     pub edit_requests: Vec<OscEditRequest>,
+    pub reported_cwd: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -93,6 +96,7 @@ impl Default for SixelObserver {
             next_id: 1,
             completed: Vec::new(),
             edit_requests: Vec::new(),
+            reported_cwd: None,
         }
     }
 }
@@ -326,6 +330,21 @@ impl Perform for SixelObserver {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
+        match params {
+            [b"7", uri] => {
+                if let Some(path) = parse_osc7_cwd(uri) {
+                    self.reported_cwd = Some(path);
+                }
+                return;
+            }
+            [b"9", b"9", raw] => {
+                if let Some(path) = parse_osc9_9_cwd(raw) {
+                    self.reported_cwd = Some(path);
+                }
+                return;
+            }
+            _ => {}
+        }
         if params.first().copied() != Some(b"999") {
             return;
         }
@@ -389,6 +408,106 @@ fn parse_osc_edit_target(raw: &str) -> Option<OscEditRequest> {
         line: None,
         col: None,
     })
+}
+
+fn parse_osc7_cwd(raw: &[u8]) -> Option<PathBuf> {
+    if raw.is_empty() || raw.len() > MAX_OSC_CWD_BYTES {
+        return None;
+    }
+    let uri = std::str::from_utf8(raw).ok()?.trim();
+    let rest = uri
+        .strip_prefix("file://")
+        .or_else(|| uri.strip_prefix("FILE://"))?;
+    let slash = rest.find('/')?;
+    let host = &rest[..slash];
+    if !is_local_osc7_host(host) {
+        return None;
+    }
+    let decoded = percent_decode_path(&rest[slash..])?;
+    let path_str = strip_windows_uri_leading_slash(&decoded);
+    if path_str.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(path_str))
+}
+
+fn parse_osc9_9_cwd(raw: &[u8]) -> Option<PathBuf> {
+    if raw.is_empty() || raw.len() > MAX_OSC_CWD_BYTES {
+        return None;
+    }
+    let path = std::str::from_utf8(raw).ok()?.trim();
+    if path.is_empty() || path.chars().any(|c| c.is_control() || c == '\0') {
+        return None;
+    }
+    Some(PathBuf::from(path))
+}
+
+fn is_local_osc7_host(host: &str) -> bool {
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(env_host) = std::env::var("HOSTNAME").or_else(|_| std::env::var("COMPUTERNAME")) {
+        let env_host = env_host.trim();
+        if !env_host.is_empty()
+            && (host.eq_ignore_ascii_case(env_host)
+                || host
+                    .split('.')
+                    .next()
+                    .is_some_and(|short| short.eq_ignore_ascii_case(env_host)))
+        {
+            return true;
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(etc_host) = std::fs::read_to_string("/etc/hostname") {
+        let etc_host = etc_host.trim();
+        if !etc_host.is_empty()
+            && (host.eq_ignore_ascii_case(etc_host)
+                || host
+                    .split('.')
+                    .next()
+                    .is_some_and(|short| short.eq_ignore_ascii_case(etc_host)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn percent_decode_path(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let decoded = String::from_utf8(out).ok()?;
+    if decoded.chars().any(|c| c.is_control() || c == '\0') {
+        return None;
+    }
+    Some(decoded)
+}
+
+fn strip_windows_uri_leading_slash(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    if cfg!(windows)
+        && bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        &path[1..]
+    } else {
+        path
+    }
 }
 
 fn default_sixel_palette() -> [(u8, u8, u8); 256] {

@@ -3055,7 +3055,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vet"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "async-channel",
  "iced",
@@ -3073,11 +3073,11 @@ dependencies = [
 
 [[package]]
 name = "vet-core"
-version = "2.0.0"
+version = "2.1.0"
 
 [[package]]
 name = "vet-editor"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "tempfile",
  "unicode-segmentation",
@@ -3086,23 +3086,25 @@ dependencies = [
 
 [[package]]
 name = "vet-platform"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "rustix 1.1.6",
  "tempfile",
+ "vet-core",
 ]
 
 [[package]]
 name = "vet-remote"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "tempfile",
+ "vet-core",
  "vet-storage",
 ]
 
 [[package]]
 name = "vet-storage"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -3111,7 +3113,7 @@ dependencies = [
 
 [[package]]
 name = "vet-terminal"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "alacritty_terminal",
  "async-channel",
@@ -3122,7 +3124,7 @@ dependencies = [
 
 [[package]]
 name = "vet-workspace"
-version = "2.0.0"
+version = "2.1.0"
 dependencies = [
  "regex",
  "tempfile",

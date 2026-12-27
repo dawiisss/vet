@@ -6,21 +6,27 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
     if q.is_empty() {
         return Some(0);
     }
-    let q_chars: Vec<char> = q.to_lowercase().chars().collect();
-    let c_chars: Vec<char> = candidate.to_lowercase().chars().collect();
-    let orig_chars: Vec<char> = candidate.chars().collect();
+    let q_chars: Vec<char> = q.chars().flat_map(char::to_lowercase).collect();
+    // Lowercase can expand one character into several. Keep the source character
+    // with each folded character so matching a Unicode title cannot index past it.
+    let folded = candidate
+        .chars()
+        .flat_map(|source| source.to_lowercase().map(move |lower| (source, lower)));
+    let mut previous = None;
+    let mut length = 0usize;
 
     let mut qi = 0usize;
     let mut score = 0i32;
     let mut prev_match: Option<usize> = None;
 
-    for (ci, &ch) in c_chars.iter().enumerate() {
+    for (ci, (source, ch)) in folded.enumerate() {
+        length += 1;
         if qi < q_chars.len() && ch == q_chars[qi] {
             score += 10;
             if ci == 0 {
                 score += 25;
-            } else if matches!(orig_chars[ci - 1], ' ' | '/' | '\\' | '-' | '_' | ':' | '.')
-                || orig_chars[ci].is_uppercase()
+            } else if matches!(previous, Some(' ' | '/' | '\\' | '-' | '_' | ':' | '.'))
+                || source.is_uppercase()
             {
                 score += 18;
             }
@@ -32,11 +38,12 @@ pub fn fuzzy_score(query: &str, candidate: &str) -> Option<i32> {
             prev_match = Some(ci);
             qi += 1;
         }
+        previous = Some(source);
     }
 
     if qi == q_chars.len() {
         // Slightly favour shorter, tighter matches.
-        score -= (c_chars.len().saturating_sub(q_chars.len())).min(40) as i32;
+        score -= (length.saturating_sub(q_chars.len())).min(40) as i32;
         Some(score)
     } else {
         None
@@ -117,6 +124,7 @@ mod tests {
         let word = fuzzy_score("gl", "GitHub Light").unwrap();
         let scattered = fuzzy_score("gl", "Gruvbox Dark Light").unwrap();
         assert!(exact > 0);
+        assert!(fuzzy_score("iz", "İz").is_some());
         assert!(word > scattered);
         assert!(fuzzy_score("xyz", "Catppuccin Mocha").is_none());
     }

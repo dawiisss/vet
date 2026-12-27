@@ -3,13 +3,45 @@
 
 use crate::theme_ui::{to_iced, to_iced_alpha};
 use iced::{
-    Border, Color, Element, Fill, Font, Length, Shadow,
+    Border, Color, Element, Fill, Font, Length, Shadow, Size,
+    advanced::text as cell_text,
+    alignment,
     widget::{
         button, container, row, scrollable, space, text, text_input,
         tooltip::Position as TooltipPosition,
     },
 };
 use vet_core::{RgbColor, ThemePalette};
+
+/// Single-line cell text shared by terminal and editor surfaces.
+pub(crate) fn glyph<T>(content: T, font: Font, size: f32, height: f32) -> cell_text::Text<T> {
+    cell_text::Text {
+        content,
+        font,
+        size: size.into(),
+        bounds: Size::new(f32::INFINITY, height),
+        align_x: cell_text::Alignment::Left,
+        align_y: alignment::Vertical::Top,
+        line_height: cell_text::LineHeight::Absolute(height.into()),
+        shaping: cell_text::Shaping::Auto,
+        wrapping: cell_text::Wrapping::None,
+    }
+}
+
+pub(crate) fn tab_bar_btn(
+    palette: ThemePalette,
+) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    let surface = to_iced(palette.surface());
+    let muted = to_iced(palette.muted());
+    move |_, status| button::Style {
+        background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+            .then_some(surface.into()),
+        text_color: muted,
+        border: Border::default(),
+        shadow: Shadow::default(),
+        snap: true,
+    }
+}
 
 fn contrast_on(bg: RgbColor, palette: &ThemePalette) -> Color {
     if bg.is_light() {
@@ -97,37 +129,22 @@ pub fn ghost_btn(palette: ThemePalette) -> impl Fn(&iced::Theme, button::Status)
     let hover_bg = surface.blend(palette.foreground, 0.06);
     let fg = to_iced(palette.foreground);
     let muted = to_iced(palette.muted());
-    move |_, status| match status {
-        button::Status::Hovered => button::Style {
-            background: Some(to_iced(hover_bg).into()),
-            text_color: fg,
+    move |_, status| {
+        let (background, text_color) = match status {
+            button::Status::Hovered => (Some(to_iced(hover_bg).into()), fg),
+            button::Status::Pressed => (Some(to_iced(surface).into()), fg),
+            _ => (None, muted),
+        };
+        button::Style {
+            background,
+            text_color,
             border: Border {
                 radius: 5.0.into(),
                 ..Default::default()
             },
             shadow: Shadow::default(),
             snap: true,
-        },
-        button::Status::Pressed => button::Style {
-            background: Some(to_iced(surface).into()),
-            text_color: fg,
-            border: Border {
-                radius: 5.0.into(),
-                ..Default::default()
-            },
-            shadow: Shadow::default(),
-            snap: true,
-        },
-        _ => button::Style {
-            background: None,
-            text_color: muted,
-            border: Border {
-                radius: 5.0.into(),
-                ..Default::default()
-            },
-            shadow: Shadow::default(),
-            snap: true,
-        },
+        }
     }
 }
 

@@ -103,78 +103,90 @@ pub fn view_settings<'a>(
     keymap: &'a KeyMap,
     tab: SettingsTab,
     draft: &'a CustomThemeDraft,
+    window_width: f32,
     config_path: &str,
     config_error: Option<&'a str>,
 ) -> Element<'a, Message> {
     let p = *palette;
     let fg = to_iced(p.foreground);
     let muted = to_iced(p.muted());
-    let accent = to_iced(p.accent);
     let bg = to_iced(p.background);
     let mantle = to_iced(p.mantle());
     let border = to_iced(p.border());
 
+    let narrow = window_width < 560.0;
+    let tab_btn = |label: &'static str, target| {
+        button(text(label).size(12))
+            .style(segmented_btn(p, tab == target))
+            .padding([6, if narrow { 9 } else { 14 }])
+            .on_press(Message::SettingsSelectTab(win, target))
+    };
     let tabs_bar = container(
         row![
-            button(text("Appearance & Themes").size(12))
-                .style(segmented_btn(p, tab == SettingsTab::Appearance))
-                .padding([5, 12])
-                .on_press(Message::SettingsSelectTab(win, SettingsTab::Appearance)),
-            button(text("Custom Theme Editor").size(12))
-                .style(segmented_btn(p, tab == SettingsTab::CustomTheme))
-                .padding([5, 12])
-                .on_press(Message::SettingsSelectTab(win, SettingsTab::CustomTheme)),
-            button(text("Keybindings").size(12))
-                .style(segmented_btn(p, tab == SettingsTab::Keybindings))
-                .padding([5, 12])
-                .on_press(Message::SettingsSelectTab(win, SettingsTab::Keybindings)),
+            tab_btn("Appearance", SettingsTab::Appearance),
+            tab_btn("Custom theme", SettingsTab::CustomTheme),
+            tab_btn("Keybindings", SettingsTab::Keybindings),
         ]
         .spacing(2),
     )
     .padding(3)
     .style(segmented_track(p));
 
-    let top_bar = container(
-        row![
-            app_icon(20.0),
-            text("Settings").size(16).color(fg),
-            tabs_bar,
-            space::horizontal(),
-            button(text("Welcome").size(11))
-                .style(ghost_btn(p))
-                .padding([4, 8])
-                .on_press(Message::ShowHelpOverlay(win, HelpOverlay::Welcome)),
-            button(text("About").size(11))
-                .style(ghost_btn(p))
-                .padding([4, 8])
-                .on_press(Message::ShowHelpOverlay(win, HelpOverlay::About)),
-            button(text("Reload config.json5").size(11))
-                .style(secondary_btn(p))
-                .padding([5, 10])
-                .on_press(Message::ReloadConfigNow),
-            button(
-                row![text("Close").size(11), kbd_badge("Esc", p)]
-                    .spacing(6)
-                    .align_y(iced::Center)
-            )
+    let title = row![app_icon(20.0), text("Settings").size(16).color(fg)]
+        .spacing(8)
+        .align_y(iced::Center);
+    let actions = row![
+        button(text("Welcome").size(12))
             .style(ghost_btn(p))
-            .padding([4, 8])
-            .on_press(Message::ToggleSettings(win)),
+            .padding([5, 6])
+            .on_press(Message::ShowHelpOverlay(win, HelpOverlay::Welcome)),
+        button(text("About").size(12))
+            .style(ghost_btn(p))
+            .padding([5, 6])
+            .on_press(Message::ShowHelpOverlay(win, HelpOverlay::About)),
+        button(text("Reload").size(12))
+            .style(secondary_btn(p))
+            .padding([5, 9])
+            .on_press(Message::ReloadConfigNow),
+        button(
+            row![
+                text("Close").size(12),
+                (!narrow).then(|| kbd_badge("Esc", p))
+            ]
+            .spacing(6)
+            .align_y(iced::Center)
+        )
+        .style(primary_btn(p))
+        .padding([5, 10])
+        .on_press(Message::ToggleSettings(win)),
+    ]
+    .spacing(if narrow { 4 } else { 8 })
+    .align_y(iced::Center);
+    let header: Element<'_, Message> = if window_width >= 840.0 {
+        row![title, tabs_bar, space::horizontal(), actions]
+            .spacing(16)
+            .align_y(iced::Center)
+            .into()
+    } else {
+        column![
+            row![title, space::horizontal(), actions].align_y(iced::Center),
+            tabs_bar
         ]
-        .spacing(10)
-        .align_y(iced::Center),
-    )
-    .width(Fill)
-    .padding([10, 16])
-    .style(move |_| container::Style {
-        background: Some(mantle.into()),
-        border: iced::Border {
-            color: border,
-            width: 1.0,
+        .spacing(8)
+        .into()
+    };
+    let top_bar = container(header)
+        .width(Fill)
+        .padding([9, if narrow { 10 } else { 16 }])
+        .style(move |_| container::Style {
+            background: Some(mantle.into()),
+            border: iced::Border {
+                color: border,
+                width: 1.0,
+                ..Default::default()
+            },
             ..Default::default()
-        },
-        ..Default::default()
-    });
+        });
 
     let status_banner = if let Some(err) = config_error {
         container(
@@ -214,11 +226,11 @@ pub fn view_settings<'a>(
     };
 
     let body: Element<'_, Message> = match tab {
-        SettingsTab::Appearance => {
-            view_appearance_tab(win, settings, palette, fg, muted, accent, border)
+        SettingsTab::Appearance => view_appearance_tab(win, settings, palette, window_width),
+        SettingsTab::CustomTheme => {
+            view_custom_theme_tab(win, draft, palette, fg, muted, window_width)
         }
-        SettingsTab::CustomTheme => view_custom_theme_tab(win, draft, palette, fg, muted, border),
-        SettingsTab::Keybindings => view_keybindings_tab(keymap, palette, fg, muted, accent),
+        SettingsTab::Keybindings => view_keybindings_tab(keymap, palette, fg, muted, narrow),
     };
 
     container(column![
@@ -239,23 +251,25 @@ fn view_appearance_tab<'a>(
     win: WindowId,
     settings: &'a AppSettings,
     palette: &'a ThemePalette,
-    fg: Color,
-    muted: Color,
-    accent: Color,
-    border: Color,
+    width: f32,
 ) -> Element<'a, Message> {
     let p = *palette;
+    let fg = to_iced(p.foreground);
+    let muted = to_iced(p.muted());
+    let accent = to_iced(p.accent);
+    let border = to_iced(p.border());
+    let columns = (((width - 58.0) / 197.0) as usize).clamp(1, 4);
     let mut grid = column![
         row![
-            text("Built-in Palettes").size(14).color(fg),
-            pill_badge("20 themes", p.accent),
+            text("Color themes").size(15).color(fg),
+            pill_badge(format!("{} built in", BUILTIN_THEMES.len()), p.accent),
         ]
         .spacing(8)
         .align_y(iced::Center),
     ]
     .spacing(10);
 
-    for chunk in BUILTIN_THEMES.chunks(4) {
+    for chunk in BUILTIN_THEMES.chunks(columns) {
         let mut r = row![].spacing(10).width(Fill);
         for theme in chunk {
             let active = settings.theme == theme.id;
@@ -313,6 +327,9 @@ fn view_appearance_tab<'a>(
             .on_press(Message::SelectTheme(id));
             r = r.push(card);
         }
+        for _ in chunk.len()..columns {
+            r = r.push(space::horizontal().width(Length::FillPortion(1)));
+        }
         grid = grid.push(r);
     }
 
@@ -363,7 +380,7 @@ fn view_appearance_tab<'a>(
                 }),
             );
         }
-        grid = grid.push(custom_row);
+        grid = grid.push(custom_row.wrap());
     }
 
     let themes_card = container(grid)
@@ -402,7 +419,7 @@ fn view_appearance_tab<'a>(
                 .on_press(Message::SetFontSize(15.0)),
         ]
         .spacing(8)
-        .align_y(iced::Center),
+        .align_y(iced::Center).wrap().vertical_spacing(6),
         row![
             text("Window opacity").size(12).color(muted).width(170),
             container(
@@ -426,7 +443,7 @@ fn view_appearance_tab<'a>(
                 .on_press(Message::SetOpacity(1.0)),
         ]
         .spacing(8)
-        .align_y(iced::Center),
+        .align_y(iced::Center).wrap().vertical_spacing(6),
         row![
             text("Cursor style").size(12).color(muted).width(170),
             seg_group(row![
@@ -452,7 +469,7 @@ fn view_appearance_tab<'a>(
             .on_press(Message::ToggleCursorBlink),
         ]
         .spacing(10)
-        .align_y(iced::Center),
+        .align_y(iced::Center).wrap().vertical_spacing(6),
         row![
             text("Tab bar position").size(12).color(muted).width(170),
             seg_group(row![
@@ -473,7 +490,7 @@ fn view_appearance_tab<'a>(
             .on_press(Message::ToggleSidebar),
         ]
         .spacing(10)
-        .align_y(iced::Center),
+        .align_y(iced::Center).wrap().vertical_spacing(6),
         row![
             text("Open previews in").size(12).color(muted).width(170),
             seg_group(row![
@@ -485,7 +502,7 @@ fn view_appearance_tab<'a>(
             ]),
         ]
         .spacing(10)
-        .align_y(iced::Center),
+        .align_y(iced::Center).wrap().vertical_spacing(6),
         row![
             text("Open files & editor in").size(12).color(muted).width(170),
             seg_group(row![
@@ -496,7 +513,7 @@ fn view_appearance_tab<'a>(
             ]),
         ]
         .spacing(10)
-        .align_y(iced::Center),
+        .align_y(iced::Center).wrap().vertical_spacing(6),
         row![
             text("Max active terminals").size(12).color(muted).width(170),
             container(
@@ -520,7 +537,7 @@ fn view_appearance_tab<'a>(
                 )),
         ]
         .spacing(8)
-        .align_y(iced::Center),
+        .align_y(iced::Center).wrap().vertical_spacing(6),
         row![
             text("Renderer (next launch)").size(12).color(muted).width(170),
             seg_group(row![
@@ -535,9 +552,9 @@ fn view_appearance_tab<'a>(
             ]),
         ]
         .spacing(10)
-        .align_y(iced::Center),
+        .align_y(iced::Center).wrap().vertical_spacing(6),
         text(
-            "Platform effects note: Linux native builds omit macOS/Windows vibrancy blur. Background opacity depends on your Wayland/X11 compositor."
+            "Window opacity depends on your desktop compositor. Renderer changes take effect after restart."
         )
         .size(11)
         .color(muted),
@@ -626,7 +643,7 @@ fn view_custom_theme_tab<'a>(
     palette: &'a ThemePalette,
     fg: Color,
     muted: Color,
-    border: Color,
+    width: f32,
 ) -> Element<'a, Message> {
     let p = *palette;
     let mut content = column![
@@ -637,7 +654,7 @@ fn view_custom_theme_tab<'a>(
                 .style(styled_input(p))
                 .padding([6, 10])
                 .on_input(move |s| Message::CustomThemeNameChanged(win, s))
-                .width(240),
+                .width(if width < 460.0 { 184 } else { 240 }),
             button(text("Clone Active Palette").size(11))
                 .style(secondary_btn(p))
                 .padding([6, 12])
@@ -648,7 +665,9 @@ fn view_custom_theme_tab<'a>(
                 .on_press(Message::SaveCustomTheme(win)),
         ]
         .spacing(10)
-        .align_y(iced::Center),
+        .align_y(iced::Center)
+        .wrap()
+        .vertical_spacing(8),
     ]
     .spacing(12);
 
@@ -662,7 +681,7 @@ fn view_custom_theme_tab<'a>(
         );
     }
 
-    for pair in REQUIRED_COLOR_KEYS.chunks(2) {
+    for pair in REQUIRED_COLOR_KEYS.chunks(if width < 650.0 { 1 } else { 2 }) {
         let mut r = row![].spacing(16).width(Fill);
         for &key in pair {
             let val = draft.tokens.get(key).map(String::as_str).unwrap_or("");
@@ -689,7 +708,6 @@ fn view_custom_theme_tab<'a>(
         content = content.push(r);
     }
 
-    let _ = border;
     container(
         container(content)
             .width(Fill)
@@ -705,7 +723,7 @@ fn view_keybindings_tab<'a>(
     palette: &'a ThemePalette,
     fg: Color,
     muted: Color,
-    accent: Color,
+    narrow: bool,
 ) -> Element<'a, Message> {
     let p = *palette;
     let mut col = column![
@@ -729,15 +747,16 @@ fn view_keybindings_tab<'a>(
         col = col.push(
             row![
                 container(pill_badge(scope, scope_tint)).width(84),
-                container(kbd_badge(&shortcut, p)).width(185),
+                container(kbd_badge(&shortcut, p)).width(if narrow { 152 } else { 185 }),
                 text(action).font(Font::MONOSPACE).size(12).color(fg),
             ]
             .spacing(10)
-            .align_y(iced::Center),
+            .align_y(iced::Center)
+            .wrap()
+            .vertical_spacing(4),
         );
     }
 
-    let _ = accent;
     container(
         container(col)
             .width(Fill)

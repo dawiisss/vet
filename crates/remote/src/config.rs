@@ -501,7 +501,6 @@ pub fn detect_ssh_targets_for_pids(root_pids: &[u32]) -> Vec<DetectedSshTarget> 
     if root_pids.is_empty() {
         return Vec::new();
     }
-    let mut allowed: HashSet<u32> = root_pids.iter().copied().collect();
     let mut parent_map: Vec<(u32, u32)> = Vec::new();
     let Ok(entries) = fs::read_dir("/proc") else {
         return Vec::new();
@@ -518,34 +517,7 @@ pub fn detect_ssh_targets_for_pids(root_pids: &[u32]) -> Vec<DetectedSshTarget> 
             parent_map.push((pid, ppid));
         }
     }
-    // Expand transitive descendants of active terminal shells.
-    loop {
-        let mut added = false;
-        for &(pid, ppid) in &parent_map {
-            if allowed.contains(&ppid) && allowed.insert(pid) {
-                added = true;
-            }
-        }
-        if !added {
-            break;
-        }
-    }
-
-    let mut targets = Vec::new();
-    let mut seen = HashSet::new();
-    let mut sorted_pids: Vec<u32> = allowed.into_iter().collect();
-    sorted_pids.sort_unstable();
-    for pid in sorted_pids {
-        let Some(argv) = read_proc_cmdline(pid) else {
-            continue;
-        };
-        if let Some(det) = parse_ssh_argv(pid, &argv)
-            && seen.insert((det.username.clone(), det.host.clone(), det.port))
-        {
-            targets.push(det);
-        }
-    }
-    targets
+    collect_ssh_targets(root_pids, &parent_map, read_proc_cmdline)
 }
 
 #[cfg(windows)]
@@ -593,10 +565,22 @@ pub fn detect_ssh_targets_for_pids(root_pids: &[u32]) -> Vec<DetectedSshTarget> 
         }
     }
 
+    collect_ssh_targets(root_pids, &parent_map, |pid| {
+        cmdlines.get(&pid).map(|raw| split_windows_cmdline(raw))
+    })
+}
+
+#[cfg(any(target_os = "linux", windows, test))]
+fn collect_ssh_targets(
+    root_pids: &[u32],
+    parent_map: &[(u32, u32)],
+    read_argv: impl Fn(u32) -> Option<Vec<String>>,
+) -> Vec<DetectedSshTarget> {
     let mut allowed: HashSet<u32> = root_pids.iter().copied().collect();
+    // Expand transitive descendants of active terminal shells.
     loop {
         let mut added = false;
-        for &(pid, ppid) in &parent_map {
+        for &(pid, ppid) in parent_map {
             if allowed.contains(&ppid) && allowed.insert(pid) {
                 added = true;
             }
@@ -611,10 +595,9 @@ pub fn detect_ssh_targets_for_pids(root_pids: &[u32]) -> Vec<DetectedSshTarget> 
     let mut sorted_pids: Vec<u32> = allowed.into_iter().collect();
     sorted_pids.sort_unstable();
     for pid in sorted_pids {
-        let Some(raw) = cmdlines.get(&pid) else {
+        let Some(argv) = read_argv(pid) else {
             continue;
         };
-        let argv = split_windows_cmdline(raw);
         if let Some(det) = parse_ssh_argv(pid, &argv)
             && seen.insert((det.username.clone(), det.host.clone(), det.port))
         {
@@ -685,6 +668,22 @@ fn read_proc_cmdline(pid: u32) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ssh_targets_include_descendants_and_keep_first_pid_per_user_host_and_port() {
+        let parents = [(30, 20), (20, 10), (40, 10), (50, 1)];
+        let targets = collect_ssh_targets(&[10], &parents, |pid| {
+            let command = match pid {
+                10 => "ssh dev@one",
+                20 => return None,
+                30 => "ssh -p 2222 dev@one",
+                40 => "ssh dev@one",
+                _ => panic!("unrelated PID {pid}"),
+            };
+            Some(command.split_whitespace().map(str::to_owned).collect())
+        });
+        assert_eq!(targets.iter().map(|t| t.pid).collect::<Vec<_>>(), [10, 30]);
+    }
 
     #[test]
     fn parses_windows_ssh_exe_cmdline() {

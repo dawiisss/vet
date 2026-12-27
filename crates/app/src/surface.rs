@@ -3,6 +3,7 @@ use crate::{
     chrome_ui::ContextMenuKind,
     input,
     theme_ui::{to_iced, to_iced_alpha},
+    ui_style::glyph,
 };
 use iced::{
     Color, Event, Font, Length, Point, Rectangle, Renderer, Size, Theme,
@@ -12,7 +13,7 @@ use iced::{
         text::{self, Paragraph as _, Renderer as _},
         widget::{Tree, tree},
     },
-    alignment, font, keyboard, mouse, window,
+    font, keyboard, mouse, window,
 };
 use std::path::PathBuf;
 use vet_core::{PaneId, SessionId, ThemePalette, WindowId};
@@ -88,20 +89,6 @@ impl Surface<'_> {
 }
 
 const PAD: f32 = 10.;
-
-fn glyph<T>(content: T, font: Font, size: f32, height: f32) -> text::Text<T> {
-    text::Text {
-        content,
-        font,
-        size: size.into(),
-        bounds: Size::new(f32::INFINITY, height),
-        align_x: text::Alignment::Left,
-        align_y: alignment::Vertical::Top,
-        line_height: text::LineHeight::Absolute(height.into()),
-        shaping: text::Shaping::Auto,
-        wrapping: text::Wrapping::None,
-    }
-}
 
 fn color(palette: &ThemePalette, colors: &Colors, ink: Ink) -> Color {
     let index = match ink {
