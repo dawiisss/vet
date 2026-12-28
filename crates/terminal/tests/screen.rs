@@ -357,3 +357,159 @@ fn osc7_and_osc9_9_report_local_cwd_and_reject_remote_or_malformed_payloads() {
     screen.feed(huge.as_bytes());
     assert_eq!(screen.take_reported_cwd(), None);
 }
+
+#[test]
+fn osc52_allows_copy_only_when_enabled_and_never_exposes_reads() {
+    let mut screen = Screen::new(Size::new(80, 24, 9, 20));
+    assert!(screen.osc52_copy_enabled());
+
+    // Copy "hello" (base64: aGVsbG8=) via OSC 52.
+    let reply = screen.feed(b"\x1b]52;c;aGVsbG8=\x07");
+    assert!(reply.is_empty());
+    assert_eq!(screen.take_clipboard_writes(), vec!["hello".to_owned()]);
+    assert!(screen.take_clipboard_writes().is_empty());
+
+    // Clipboard read query (`?`) must NEVER produce a reply.
+    let read_reply = screen.feed(b"\x1b]52;c;?\x07");
+    assert!(read_reply.is_empty());
+
+    // Disabling OSC 52 drops clipboard store requests.
+    screen.set_osc52_copy(false);
+    assert!(!screen.osc52_copy_enabled());
+    screen.feed(b"\x1b]52;c;aGVsbG8=\x07");
+    assert!(screen.take_clipboard_writes().is_empty());
+}
+
+#[test]
+fn bell_osc9_and_osc777_emit_notifications_without_breaking_osc9_9_cwd() {
+    let mut screen = Screen::new(Size::new(80, 24, 9, 20));
+
+    // BEL triggers bell flag.
+    screen.feed(b"hi\x07");
+    assert!(screen.take_bell());
+    assert!(!screen.take_bell());
+
+    // OSC 9;<msg> produces a notification.
+    screen.feed(b"\x1b]9;Build finished\x1b\\");
+    let notes = screen.take_notifications();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].title, None);
+    assert_eq!(notes[0].body, "Build finished");
+
+    // OSC 777;notify;<title>;<body> produces titled notification.
+    screen.feed(b"\x1b]777;notify;Cargo;All tests passed\x1b\\");
+    let notes = screen.take_notifications();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].title.as_deref(), Some("Cargo"));
+    assert_eq!(notes[0].body, "All tests passed");
+
+    // OSC 9;9;<cwd> still routes strictly to CWD, not notifications.
+    screen.feed(b"\x1b]9;9;/tmp/work\x1b\\");
+    assert!(screen.take_notifications().is_empty());
+    assert_eq!(
+        screen.take_reported_cwd(),
+        Some(std::path::PathBuf::from("/tmp/work"))
+    );
+}
+
+#[test]
+fn osc133_tracks_prompts_jumps_and_extracts_last_command_output() {
+    let mut screen = Screen::new(Size::new(80, 6, 9, 20));
+
+    // Emit 10 prompt/command cycles so earlier prompts scroll into scrollback history.
+    for i in 0..10 {
+        let seq = format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07echo {i}\r\n\x1b]133;C\x07out-{i}-line1\r\nout-{i}-line2\r\n\x1b]133;D;{}\x07",
+            if i == 9 { 0 } else { 1 }
+        );
+        screen.feed(seq.as_bytes());
+    }
+
+    assert_eq!(screen.prompts.len(), 10);
+    let completed = screen.take_completed_commands();
+    assert_eq!(completed.len(), 10);
+    assert_eq!(completed.last().and_then(|c| c.exit_code), Some(0));
+
+    // Extract last command output.
+    let output = screen.last_command_output().expect("last output");
+    assert_eq!(output, "out-9-line1\nout-9-line2");
+
+    // Jump backwards through prompts into scrollback, then forwards again.
+    let prev = screen.jump_prompt(true);
+    assert!(prev.is_some());
+    assert!(screen.term.grid().display_offset() > 0);
+    let next = screen.jump_prompt(false);
+    assert!(next.is_some());
+}
+
+#[test]
+fn kitty_graphics_supports_query_direct_chunked_png_place_delete_and_blocks_file_mode() {
+    let mut screen = Screen::new(Size::new(80, 24, 9, 20));
+
+    // 1. Capability query returns OK with id.
+    let reply = screen.feed(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
+    assert_eq!(reply, b"\x1b_Gi=31;OK\x1b\\");
+
+    // 2. Direct 2x1 RGBA image (red + blue, full alpha), chunked with m=1 then m=0.
+    // Red (255,0,0,255) + Blue (0,0,255,255) = [255,0,0,255, 0,0,255,255] -> base64 "/wAA/wAA//8="
+    let reply = screen.feed(b"\x1b_Ga=T,f=32,s=2,v=1,i=7,m=1;/wAA/w\x1b\\\x1b_Gm=0;AA//8=\x1b\\");
+    assert_eq!(reply, b"\x1b_Gi=7;OK\x1b\\");
+    assert_eq!(screen.images.len(), 1);
+    assert_eq!(screen.images[0].kitty_id, Some(7));
+    assert_eq!(screen.images[0].width, 2);
+    assert_eq!(screen.images[0].height, 1);
+    assert!(!screen.images[0].spans.is_empty());
+
+    // 3. Re-place stored image id=7 via a=p.
+    let reply = screen.feed(b"\x1b_Ga=p,i=7,q=1\x1b\\");
+    assert!(reply.is_empty()); // quiet=1 suppresses OK
+    assert_eq!(screen.images.len(), 2);
+
+    // 4. Delete by id removes both placements of id=7.
+    screen.feed(b"\x1b_Ga=d,d=i,i=7\x1b\\");
+    assert!(screen.images.is_empty());
+
+    // 5. PNG payload (f=100) — encode a real 2x2 RGBA PNG via `png` crate.
+    let mut png_bytes = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, 2, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        let mut writer = enc.write_header().expect("png header");
+        writer
+            .write_image_data(&[
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+            ])
+            .expect("png data");
+    }
+    const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for chunk in png_bytes.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = *chunk.get(1).unwrap_or(&0) as usize;
+        let b2 = *chunk.get(2).unwrap_or(&0) as usize;
+        b64.push(B64[b0 >> 2] as char);
+        b64.push(B64[((b0 & 3) << 4) | (b1 >> 4)] as char);
+        if chunk.len() > 1 {
+            b64.push(B64[((b1 & 15) << 2) | (b2 >> 6)] as char);
+        } else {
+            b64.push('=');
+        }
+        if chunk.len() > 2 {
+            b64.push(B64[b2 & 63] as char);
+        } else {
+            b64.push('=');
+        }
+    }
+    let png_seq = format!("\x1b_Ga=T,f=100,i=9;{b64}\x1b\\");
+    let reply = screen.feed(png_seq.as_bytes());
+    assert_eq!(reply, b"\x1b_Gi=9;OK\x1b\\");
+    assert_eq!(screen.images.len(), 1);
+    assert_eq!(screen.images[0].width, 2);
+    assert_eq!(screen.images[0].height, 2);
+
+    // 6. File transmission (`t=f`) must be ignored for security.
+    let reply = screen.feed(b"\x1b_Ga=T,t=f,f=100,i=99;L2V0Yy9wYXNzd2Q=\x1b\\");
+    assert!(reply.is_empty());
+    assert_eq!(screen.images.len(), 1);
+}

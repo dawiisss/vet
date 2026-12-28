@@ -27,15 +27,15 @@ use vet_platform::{
     format_rate, format_uptime,
 };
 use vet_remote::{
-    ConflictPolicy, DetectedSshTarget, RemoteDirEntry, RemoteFilePreview, SshConfigAlias, SshHost,
-    TrustDecision,
+    ActiveTunnelInfo, ConflictPolicy, DetectedSshTarget, RemoteDirEntry, RemoteFilePreview,
+    SshConfigAlias, SshHost, TrustDecision,
 };
 use vet_storage::{
     AppSettings, ClipboardEntry, HistorySession, PreviewOpenMode, ScrollbackPage, ShellProfile,
     SidebarPlacement, Snippet, TabBarPosition, WorkspaceSnapshot,
 };
 use vet_workspace::{
-    DiffLineKind, DiscoveredTask, FilePreview, GitBranch, GitCommit, GitDiff, GitStatus,
+    DiffLineKind, DiscoveredTask, FilePreview, GitBranch, GitCommit, GitDiff, GitStash, GitStatus,
     SearchOutcome, WorkspaceEntry,
 };
 
@@ -133,6 +133,7 @@ pub enum GitSubTab {
     Changes,
     Graph,
     Branches,
+    Stashes,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -141,6 +142,7 @@ pub struct GitPanelState {
     pub status: Option<GitStatus>,
     pub commits: Vec<GitCommit>,
     pub branches: Vec<GitBranch>,
+    pub stashes: Vec<GitStash>,
     pub error: Option<String>,
     pub confirm_discard: Option<String>,
     pub diff: Option<GitDiff>,
@@ -262,6 +264,7 @@ pub struct SidebarData<'a> {
     pub system: &'a SystemPanelState,
     pub ssh_hosts: &'a [SshHost],
     pub ssh_hosts_error: Option<&'a str>,
+    pub active_tunnels: &'a [ActiveTunnelInfo],
     pub connections: &'a ConnectionsPanelState,
     pub named_workspaces: &'a BTreeMap<String, WorkspaceSnapshot>,
     pub profiles: &'a [ShellProfile],
@@ -1188,9 +1191,15 @@ pub fn view_sidebar<'a>(
                         .style(chip_btn(p, g.tab == GitSubTab::Branches))
                         .padding([2, 6])
                         .on_press(Message::GitSelectTab(win, GitSubTab::Branches)),
+                    button(text(format!("Stash ({})", g.stashes.len())).size(10))
+                        .style(chip_btn(p, g.tab == GitSubTab::Stashes))
+                        .padding([2, 6])
+                        .on_press(Message::GitSelectTab(win, GitSubTab::Stashes)),
                 ]
                 .spacing(4)
-                .align_y(iced::Center),
+                .align_y(iced::Center)
+                .wrap()
+                .vertical_spacing(4),
             ]
             .spacing(6)
             .padding([8, 8]);
@@ -1465,6 +1474,15 @@ pub fn view_sidebar<'a>(
                         }
                     }
                     GitSubTab::Branches => {
+                        col = col.push(
+                            row![
+                                button(text("+ New Branch…").size(10))
+                                    .style(accent_pill_btn(p))
+                                    .padding([2, 7])
+                                    .on_press(Message::GitCreateBranchPrompt(win)),
+                            ]
+                            .spacing(4),
+                        );
                         if g.branches.is_empty() {
                             col = col.push(text("No local branches yet").size(11).color(muted));
                         } else {
@@ -1473,26 +1491,116 @@ pub fn view_sidebar<'a>(
                                     text(if br.current { "●" } else { "○" })
                                         .size(10)
                                         .color(if br.current { green } else { muted }),
-                                    text(single_line_preview(&br.name, 18))
+                                    text(single_line_preview(&br.name, 16))
                                         .font(Font::MONOSPACE)
                                         .size(11)
                                         .color(if br.current { accent } else { fg })
                                         .width(Fill),
                                 ]
-                                .spacing(5)
+                                .spacing(4)
                                 .align_y(iced::Center);
                                 if !br.current {
-                                    r = r.push(
-                                        button(text("Switch").size(9))
-                                            .style(secondary_btn(p))
-                                            .padding([2, 6])
-                                            .on_press(Message::GitCheckoutBranch(
-                                                win,
-                                                br.name.clone(),
-                                            )),
-                                    );
+                                    r = r
+                                        .push(
+                                            button(text("Switch").size(9))
+                                                .style(secondary_btn(p))
+                                                .padding([2, 5])
+                                                .on_press(Message::GitCheckoutBranch(
+                                                    win,
+                                                    br.name.clone(),
+                                                )),
+                                        )
+                                        .push(
+                                            button(text("Del").size(9).color(red))
+                                                .style(secondary_btn(p))
+                                                .padding([2, 5])
+                                                .on_press(Message::GitDeleteBranch(
+                                                    win,
+                                                    br.name.clone(),
+                                                )),
+                                        );
                                 }
                                 col = col.push(r);
+                            }
+                        }
+                    }
+                    GitSubTab::Stashes => {
+                        col = col.push(
+                            row![
+                                button(text("Stash…").size(10))
+                                    .style(accent_pill_btn(p))
+                                    .padding([2, 7])
+                                    .on_press(Message::GitStashPushPrompt(win)),
+                                button(text("Stash +Untracked").size(10))
+                                    .style(secondary_btn(p))
+                                    .padding([2, 6])
+                                    .on_press(Message::GitStashPushUntracked(win)),
+                            ]
+                            .spacing(4)
+                            .wrap()
+                            .vertical_spacing(4),
+                        );
+                        if g.stashes.is_empty() {
+                            col = col.push(text("No stashes yet").size(11).color(muted));
+                        } else {
+                            for st_item in &g.stashes {
+                                col = col.push(
+                                    container(
+                                        column![
+                                            row![
+                                                text(st_item.reference.as_str())
+                                                    .font(Font::MONOSPACE)
+                                                    .size(10)
+                                                    .color(accent),
+                                                text(single_line_preview(&st_item.branch, 14))
+                                                    .size(9)
+                                                    .color(muted),
+                                            ]
+                                            .spacing(6)
+                                            .align_y(iced::Center),
+                                            text(single_line_preview(&st_item.message, 32))
+                                                .size(11)
+                                                .color(fg),
+                                            row![
+                                                button(text("Pop").size(9))
+                                                    .style(accent_pill_btn(p))
+                                                    .padding([2, 6])
+                                                    .on_press(Message::GitStashPop(
+                                                        win,
+                                                        st_item.index
+                                                    )),
+                                                button(text("Apply").size(9))
+                                                    .style(secondary_btn(p))
+                                                    .padding([2, 6])
+                                                    .on_press(Message::GitStashApply(
+                                                        win,
+                                                        st_item.index
+                                                    )),
+                                                button(text("Drop").size(9).color(red))
+                                                    .style(secondary_btn(p))
+                                                    .padding([2, 6])
+                                                    .on_press(Message::GitStashDrop(
+                                                        win,
+                                                        st_item.index
+                                                    )),
+                                            ]
+                                            .spacing(4),
+                                        ]
+                                        .spacing(3),
+                                    )
+                                    .width(Fill)
+                                    .padding([5, 6])
+                                    .style(move |_| {
+                                        container::Style {
+                                            background: Some(surface.into()),
+                                            border: iced::Border {
+                                                radius: 4.0.into(),
+                                                ..Default::default()
+                                            },
+                                            ..Default::default()
+                                        }
+                                    }),
+                                );
                             }
                         }
                     }
@@ -2132,6 +2240,13 @@ pub fn view_sidebar<'a>(
                                                     win,
                                                     host.id.clone()
                                                 )),
+                                            button(text("+Tunnel").size(10))
+                                                .style(secondary_btn(p))
+                                                .padding([2, 5])
+                                                .on_press(Message::RemoteAddTunnelPrompt(
+                                                    win,
+                                                    host.id.clone()
+                                                )),
                                             button(text("Edit").size(10))
                                                 .style(secondary_btn(p))
                                                 .padding([2, 5])
@@ -2148,7 +2263,69 @@ pub fn view_sidebar<'a>(
                                                 )),
                                         ]
                                         .spacing(3)
-                                        .align_y(iced::Center),
+                                        .align_y(iced::Center)
+                                        .wrap()
+                                        .vertical_spacing(3),
+                                        column(host.tunnels.iter().map(|t| {
+                                            let active_pid = data
+                                                .active_tunnels
+                                                .iter()
+                                                .find(|a| a.tunnel.id == t.id)
+                                                .map(|a| a.pid);
+                                            let action_btn = if active_pid.is_some() {
+                                                button(text("Stop").size(9))
+                                                    .style(danger_btn(p))
+                                                    .padding([1, 5])
+                                                    .on_press(Message::RemoteStopTunnel(
+                                                        win,
+                                                        t.id.clone(),
+                                                    ))
+                                            } else {
+                                                button(text("Start").size(9))
+                                                    .style(secondary_btn(p))
+                                                    .padding([1, 5])
+                                                    .on_press(Message::RemoteStartTunnel(
+                                                        win,
+                                                        host.id.clone(),
+                                                        t.id.clone(),
+                                                    ))
+                                            };
+                                            row![
+                                                text(if active_pid.is_some() {
+                                                    "●"
+                                                } else {
+                                                    "○"
+                                                })
+                                                .size(9)
+                                                .color(if active_pid.is_some() {
+                                                    green
+                                                } else {
+                                                    muted
+                                                }),
+                                                text(single_line_preview(&t.display_summary(), 22))
+                                                    .font(Font::MONOSPACE)
+                                                    .size(9)
+                                                    .color(if active_pid.is_some() {
+                                                        green
+                                                    } else {
+                                                        fg
+                                                    })
+                                                    .width(Fill),
+                                                action_btn,
+                                                button(text("×").size(10).color(muted))
+                                                    .style(list_row_btn(p, false))
+                                                    .padding([1, 3])
+                                                    .on_press(Message::RemoteDeleteTunnel(
+                                                        win,
+                                                        host.id.clone(),
+                                                        t.id.clone(),
+                                                    )),
+                                            ]
+                                            .spacing(3)
+                                            .align_y(iced::Center)
+                                            .into()
+                                        }))
+                                        .spacing(2),
                                     ]
                                     .spacing(3),
                                 )
@@ -2836,6 +3013,53 @@ pub fn view_sidebar<'a>(
                 );
             }
 
+            if !data.active_tunnels.is_empty() {
+                col = col.push(
+                    text(format!(
+                        "Active SSH Tunnels ({})",
+                        data.active_tunnels.len()
+                    ))
+                    .size(11)
+                    .color(green),
+                );
+                for t in data.active_tunnels {
+                    col = col.push(
+                        container(
+                            row![
+                                column![
+                                    text(single_line_preview(&t.tunnel.display_summary(), 26))
+                                        .font(Font::MONOSPACE)
+                                        .size(10)
+                                        .color(green),
+                                    text(format!("{} · PID {}", t.host_name, t.pid))
+                                        .size(9)
+                                        .color(muted),
+                                ]
+                                .spacing(1)
+                                .width(Fill),
+                                button(text("Stop").size(9))
+                                    .style(danger_btn(p))
+                                    .padding([2, 6])
+                                    .on_press(Message::RemoteStopTunnel(win, t.tunnel.id.clone())),
+                            ]
+                            .spacing(4)
+                            .align_y(iced::Center),
+                        )
+                        .width(Fill)
+                        .padding([4, 6])
+                        .style(move |_| container::Style {
+                            background: Some(surface.into()),
+                            border: iced::Border {
+                                color: green,
+                                width: 1.0,
+                                radius: 4.0.into(),
+                            },
+                            ..Default::default()
+                        }),
+                    );
+                }
+            }
+
             if pt.listeners.is_empty() {
                 col = col.push(
                     text("No listening TCP ports detected.")
@@ -3270,7 +3494,7 @@ pub fn view_diff_overlay<'a>(
                 .color(muted),
         );
     } else {
-        for line in diff.lines.iter().take(400) {
+        for (line_idx, line) in diff.lines.iter().take(400).enumerate() {
             let (color, line_bg) = match line.kind {
                 DiffLineKind::Added => (green, Some(to_iced_alpha(p.ansi[2], 0.09).into())),
                 DiffLineKind::Removed => (red, Some(to_iced_alpha(p.ansi[1], 0.09).into())),
@@ -3278,19 +3502,59 @@ pub fn view_diff_overlay<'a>(
                 DiffLineKind::Header => (muted, None),
                 DiffLineKind::Context => (fg, None),
             };
-            body = body.push(
-                container(
+            let hunk_match = if line.kind == DiffLineKind::Hunk && !diff.untracked {
+                diff.hunks.iter().find(|h| h.start_line == line_idx)
+            } else {
+                None
+            };
+            let content: Element<'_, Message> = if let Some(hunk) = hunk_match {
+                let mut hrow = row![
                     text(line.text.as_str())
                         .font(Font::MONOSPACE)
                         .size(12)
-                        .color(color),
-                )
-                .width(Fill)
-                .padding([1, 6])
-                .style(move |_| container::Style {
-                    background: line_bg,
-                    ..Default::default()
-                }),
+                        .color(color)
+                        .width(Fill),
+                ]
+                .spacing(6)
+                .align_y(iced::Center);
+                if diff.staged {
+                    hrow = hrow.push(
+                        button(text("Unstage Hunk").size(10))
+                            .style(secondary_btn(p))
+                            .padding([2, 7])
+                            .on_press(Message::GitUnstageHunk(win, hunk.index)),
+                    );
+                } else {
+                    hrow = hrow
+                        .push(
+                            button(text("Stage Hunk").size(10))
+                                .style(accent_pill_btn(p))
+                                .padding([2, 7])
+                                .on_press(Message::GitStageHunk(win, hunk.index)),
+                        )
+                        .push(
+                            button(text("Discard Hunk").size(10).color(red))
+                                .style(secondary_btn(p))
+                                .padding([2, 7])
+                                .on_press(Message::GitDiscardHunk(win, hunk.index)),
+                        );
+                }
+                hrow.into()
+            } else {
+                text(line.text.as_str())
+                    .font(Font::MONOSPACE)
+                    .size(12)
+                    .color(color)
+                    .into()
+            };
+            body = body.push(
+                container(content)
+                    .width(Fill)
+                    .padding([1, 6])
+                    .style(move |_| container::Style {
+                        background: line_bg,
+                        ..Default::default()
+                    }),
             );
         }
         if diff.lines.len() > 400 || diff.truncated {
@@ -3919,8 +4183,22 @@ pub fn view_context_menu<'a>(
                     None,
                     false,
                     Message::ContextClearTerminal(win, session),
+                ))
+                .push(item_btn(
+                    "Toggle Broadcast Input",
+                    Some("Ctrl+Shift+B"),
+                    None,
+                    false,
+                    Message::ToggleBroadcastInput(win),
+                ))
+                .push(item_btn(
+                    "Copy Last Command Output",
+                    Some("Ctrl+Shift+Y"),
+                    None,
+                    false,
+                    Message::CopyLastCommandOutput(win),
                 ));
-            approx_height += 120.0;
+            approx_height += 180.0;
         }
         ContextMenuKind::Editor { doc, .. } => {
             items = items
@@ -3951,8 +4229,22 @@ pub fn view_context_menu<'a>(
                     None,
                     false,
                     Message::ReplacePrompt(win),
+                ))
+                .push(item_btn(
+                    "Go to Line…",
+                    Some("Ctrl+G"),
+                    None,
+                    false,
+                    Message::GoToLinePrompt(win),
+                ))
+                .push(item_btn(
+                    "Toggle Word Wrap",
+                    Some("Alt+Z"),
+                    None,
+                    false,
+                    Message::ToggleEditorWordWrap,
                 ));
-            approx_height += 120.0;
+            approx_height += 180.0;
         }
         ContextMenuKind::Sidebar => {
             items = items

@@ -471,6 +471,44 @@ fn view_appearance_tab<'a>(
         .spacing(10)
         .align_y(iced::Center).wrap().vertical_spacing(6),
         row![
+            text("Terminal & Editor").size(12).color(muted).width(170),
+            button(
+                text(if settings.osc52_copy {
+                    "OSC 52 Copy: On"
+                } else {
+                    "OSC 52 Copy: Off"
+                })
+                .size(11)
+            )
+            .style(toggle_pill_btn(p, settings.osc52_copy))
+            .padding([5, 10])
+            .on_press(Message::ToggleOsc52Copy),
+            button(
+                text(if settings.terminal_notifications {
+                    "Notifications: On"
+                } else {
+                    "Notifications: Off"
+                })
+                .size(11)
+            )
+            .style(toggle_pill_btn(p, settings.terminal_notifications))
+            .padding([5, 10])
+            .on_press(Message::ToggleTerminalNotifications),
+            button(
+                text(if settings.editor_word_wrap {
+                    "Word Wrap: On"
+                } else {
+                    "Word Wrap: Off"
+                })
+                .size(11)
+            )
+            .style(toggle_pill_btn(p, settings.editor_word_wrap))
+            .padding([5, 10])
+            .on_press(Message::ToggleEditorWordWrap),
+        ]
+        .spacing(10)
+        .align_y(iced::Center).wrap().vertical_spacing(6),
+        row![
             text("Tab bar position").size(12).color(muted).width(170),
             seg_group(row![
                 tab_pos_btn("Top", TabBarPosition::Top, settings.tab_bar_position, p),

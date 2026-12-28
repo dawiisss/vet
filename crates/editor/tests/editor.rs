@@ -270,3 +270,54 @@ fn find_replace_and_tab_completion_work_and_undo_cleanly() {
         "let first_val = 1;\nlet x = configuration_value"
     );
 }
+
+#[test]
+fn goto_line_matching_brackets_and_multi_cursor_edit_undo_cleanly() {
+    use vet_editor::Position;
+    let mut doc = Document::from_text(
+        None,
+        "fn main() {\n    let foo = (1 + (2 * 3));\n    let bar = foo + foo;\n}\n",
+        true,
+    );
+
+    // Go to line/col (1-based) and verify clamping.
+    doc.goto_line_col(2, Some(15));
+    assert_eq!(doc.cursor_line_col_1based(), (2, 15));
+    doc.goto_line_col(999, None);
+    assert_eq!(doc.cursor_line_col_1based(), (5, 1));
+
+    // Matching brackets on nested parens and braces.
+    doc.goto_line_col(1, Some(11)); // '{'
+    let (open, close) = doc.matching_bracket().expect("matching brace");
+    assert_eq!(open, Position::new(0, 10));
+    assert_eq!(close, Position::new(3, 0));
+
+    doc.goto_line_col(2, Some(15)); // '(' before 1
+    let (p_open, p_close) = doc.matching_bracket().expect("matching paren");
+    assert_eq!(p_open.line, 1);
+    assert_eq!(p_close.line, 1);
+    assert!(p_close.col > p_open.col);
+
+    // Multi-cursor Ctrl+D: select `foo`, add two more occurrences, type `baz`, undo atomically.
+    doc.goto_line_col(2, Some(9)); // inside `foo`
+    assert!(doc.add_next_occurrence()); // selects first `foo`
+    assert_eq!(doc.selected_text().as_deref(), Some("foo"));
+    assert!(doc.add_next_occurrence()); // second `foo`
+    assert!(doc.add_next_occurrence()); // third `foo`
+    assert!(!doc.add_next_occurrence()); // no 4th occurrence
+    assert_eq!(doc.all_selections().len(), 3);
+
+    doc.insert_text("baz");
+    assert_eq!(doc.line(1), Some("    let baz = (1 + (2 * 3));"));
+    assert_eq!(doc.line(2), Some("    let bar = baz + baz;"));
+    assert_eq!(doc.all_selections().len(), 3);
+
+    // One undo reverts all 3 cursors atomically.
+    assert!(doc.undo());
+    assert_eq!(doc.line(1), Some("    let foo = (1 + (2 * 3));"));
+    assert_eq!(doc.line(2), Some("    let bar = foo + foo;"));
+    assert_eq!(doc.all_selections().len(), 3);
+
+    doc.clear_extra_cursors();
+    assert!(!doc.has_extra_cursors());
+}

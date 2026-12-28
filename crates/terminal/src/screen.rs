@@ -1,9 +1,13 @@
+use crate::kitty::{KittyAction, KittyObserver};
 use crate::links::{LinkMatch, LinkTarget, detect_link_with_span, validate_safe_url};
-use crate::sixel::{MAX_IMAGES_PER_SCREEN, OscEditRequest, SixelObserver, TerminalImage};
+use crate::sixel::{
+    CompletedCommand, MAX_IMAGES_PER_SCREEN, OscEditRequest, PromptEvent, PromptMark,
+    SixelObserver, TerminalImage, TerminalNotification,
+};
 use alacritty_terminal::{
     Term,
     event::{Event, EventListener, WindowSize},
-    grid::Dimensions,
+    grid::{Dimensions, Scroll},
     index::{Boundary, Column, Direction, Line, Point},
     term::{
         Config, Osc52, TermMode,
@@ -19,7 +23,11 @@ use std::{
     cell::RefCell,
     path::{Path, PathBuf},
     rc::Rc,
+    time::Instant,
 };
+
+const MAX_PROMPTS_PER_SCREEN: usize = 256;
+const MAX_OSC52_CLIPBOARD_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size {
@@ -62,7 +70,9 @@ impl EventListener for Responses {
             | Event::ResetTitle
             | Event::PtyWrite(_)
             | Event::TextAreaSizeRequest(_)
-            | Event::ColorRequest(_, _) => self.0.borrow_mut().push(event),
+            | Event::ColorRequest(_, _)
+            | Event::Bell
+            | Event::ClipboardStore(_, _) => self.0.borrow_mut().push(event),
             _ => {}
         }
     }
@@ -74,10 +84,18 @@ pub struct Screen {
     pub title: String,
     pub found: Option<Match>,
     pub images: Vec<TerminalImage>,
+    pub prompts: Vec<PromptMark>,
     pub revision: u64,
+    osc52_copy: bool,
+    bell_triggered: bool,
+    clipboard_writes: Vec<String>,
+    notifications: Vec<TerminalNotification>,
+    completed_commands: Vec<CompletedCommand>,
+    active_cmd_started: Option<Instant>,
     parser: Processor,
     sixel_parser: VteParser,
     sixel: SixelObserver,
+    kitty: KittyObserver,
     responses: Responses,
 }
 
@@ -85,7 +103,7 @@ impl Screen {
     pub fn new(size: Size) -> Self {
         let responses = Responses::default();
         let config = Config {
-            osc52: Osc52::Disabled,
+            osc52: Osc52::OnlyCopy,
             ..Config::default()
         };
         Self {
@@ -94,12 +112,41 @@ impl Screen {
             title: String::new(),
             found: None,
             images: Vec::new(),
+            prompts: Vec::new(),
             revision: 0,
+            osc52_copy: true,
+            bell_triggered: false,
+            clipboard_writes: Vec::new(),
+            notifications: Vec::new(),
+            completed_commands: Vec::new(),
+            active_cmd_started: None,
             parser: Processor::new(),
             sixel_parser: VteParser::new(),
             sixel: SixelObserver::default(),
+            kitty: KittyObserver::default(),
             responses,
         }
+    }
+
+    /// Enable or disable safe copy-only `OSC 52` clipboard writes.
+    /// Clipboard reads (`OnlyPaste`/`CopyPaste`) are always forbidden.
+    pub fn set_osc52_copy(&mut self, enabled: bool) {
+        if self.osc52_copy == enabled {
+            return;
+        }
+        self.osc52_copy = enabled;
+        self.term.set_options(Config {
+            osc52: if enabled {
+                Osc52::OnlyCopy
+            } else {
+                Osc52::Disabled
+            },
+            ..Config::default()
+        });
+    }
+
+    pub fn osc52_copy_enabled(&self) -> bool {
+        self.osc52_copy
     }
 
     pub fn resize(&mut self, size: Size) {
@@ -110,10 +157,29 @@ impl Screen {
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        // When a single read chunk contains one or more `OSC 133` prompt markers,
+        // advance at each marker boundary so cursor/scroll positions are exact.
+        if let Some(first) = find_osc133_end(bytes, 0)
+            && first < bytes.len()
+        {
+            let mut replies = Vec::new();
+            let mut offset = 0;
+            while offset < bytes.len() {
+                let end = find_osc133_end(bytes, offset).unwrap_or(bytes.len());
+                replies.extend(self.feed_chunk(&bytes[offset..end]));
+                offset = end;
+            }
+            return replies;
+        }
+        self.feed_chunk(bytes)
+    }
+
+    fn feed_chunk(&mut self, bytes: &[u8]) -> Vec<u8> {
         let was_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
         let hist_before = self.term.grid().history_size() as i32;
         let cursor_before = self.term.grid().cursor.point;
         self.sixel_parser.advance(&mut self.sixel, bytes);
+        self.kitty.advance(bytes);
         self.parser.advance(&mut self.term, bytes);
         self.revision = self.revision.wrapping_add(1);
         let is_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
@@ -127,12 +193,27 @@ impl Screen {
                 }
                 let oldest = -hist_after - 64;
                 self.images.retain(|img| img.anchor_line >= oldest);
+                for mark in &mut self.prompts {
+                    mark.prompt_line -= scrolled;
+                    if let Some(l) = &mut mark.command_line {
+                        *l -= scrolled;
+                    }
+                    if let Some(l) = &mut mark.output_start_line {
+                        *l -= scrolled;
+                    }
+                    if let Some(l) = &mut mark.output_end_line {
+                        *l -= scrolled;
+                    }
+                }
+                self.prompts.retain(|m| m.prompt_line >= oldest);
             }
         }
+        let cursor_after = self.term.grid().cursor.point;
         if !self.sixel.completed.is_empty() {
             for decoded in self.sixel.completed.drain(..) {
                 self.images.push(TerminalImage {
                     id: decoded.id,
+                    kitty_id: None,
                     anchor_line: cursor_before.line.0 - scrolled,
                     anchor_col: cursor_before.column.0,
                     width: decoded.width,
@@ -140,12 +221,92 @@ impl Screen {
                     spans: decoded.spans,
                 });
             }
-            if self.images.len() > MAX_IMAGES_PER_SCREEN {
-                let excess = self.images.len() - MAX_IMAGES_PER_SCREEN;
-                self.images.drain(..excess);
+        }
+        if !self.kitty.actions.is_empty() {
+            for action in self.kitty.actions.drain(..) {
+                match action {
+                    KittyAction::DeleteAll => {
+                        self.images.retain(|img| img.kitty_id.is_none());
+                    }
+                    KittyAction::DeleteById(id) => {
+                        self.images.retain(|img| img.kitty_id != Some(id));
+                    }
+                    KittyAction::Display { kitty_id, image } => {
+                        self.images.push(TerminalImage {
+                            id: image.id,
+                            kitty_id,
+                            anchor_line: cursor_after.line.0,
+                            anchor_col: cursor_after.column.0,
+                            width: image.width,
+                            height: image.height,
+                            spans: image.spans,
+                        });
+                    }
+                }
             }
         }
-        self.replies()
+        if self.images.len() > MAX_IMAGES_PER_SCREEN {
+            let excess = self.images.len() - MAX_IMAGES_PER_SCREEN;
+            self.images.drain(..excess);
+        }
+        if !self.sixel.notifications.is_empty() {
+            self.notifications.append(&mut self.sixel.notifications);
+        }
+        if !self.sixel.prompt_events.is_empty() {
+            let cur_line = cursor_after.line.0;
+            for ev in self.sixel.prompt_events.drain(..) {
+                match ev {
+                    PromptEvent::PromptStart => {
+                        self.prompts.push(PromptMark {
+                            prompt_line: cur_line,
+                            command_line: None,
+                            output_start_line: None,
+                            output_end_line: None,
+                            exit_code: None,
+                            duration_ms: None,
+                        });
+                        if self.prompts.len() > MAX_PROMPTS_PER_SCREEN {
+                            let excess = self.prompts.len() - MAX_PROMPTS_PER_SCREEN;
+                            self.prompts.drain(..excess);
+                        }
+                    }
+                    PromptEvent::CommandStart => {
+                        if let Some(last) = self.prompts.last_mut() {
+                            last.command_line = Some(cur_line);
+                        }
+                    }
+                    PromptEvent::OutputStart => {
+                        self.active_cmd_started = Some(Instant::now());
+                        if let Some(last) = self.prompts.last_mut() {
+                            last.output_start_line = Some(cur_line);
+                        }
+                    }
+                    PromptEvent::CommandFinished(exit_code) => {
+                        let duration_ms = self
+                            .active_cmd_started
+                            .take()
+                            .map(|t| t.elapsed().as_millis() as u64)
+                            .unwrap_or(0);
+                        if let Some(last) = self.prompts.last_mut() {
+                            let start = last.output_start_line.unwrap_or(last.prompt_line);
+                            let end = (cur_line - 1).max(start);
+                            last.output_end_line = Some(end);
+                            last.exit_code = exit_code;
+                            last.duration_ms = Some(duration_ms);
+                        }
+                        self.completed_commands.push(CompletedCommand {
+                            exit_code,
+                            duration_ms,
+                        });
+                    }
+                }
+            }
+        }
+        let mut reply = self.replies();
+        if !self.kitty.replies.is_empty() {
+            reply.append(&mut self.kitty.replies);
+        }
+        reply
     }
 
     pub fn take_edit_requests(&mut self) -> Vec<OscEditRequest> {
@@ -154,6 +315,76 @@ impl Screen {
 
     pub fn take_reported_cwd(&mut self) -> Option<PathBuf> {
         self.sixel.reported_cwd.take()
+    }
+
+    pub fn take_clipboard_writes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.clipboard_writes)
+    }
+
+    pub fn take_bell(&mut self) -> bool {
+        std::mem::take(&mut self.bell_triggered)
+    }
+
+    pub fn take_notifications(&mut self) -> Vec<TerminalNotification> {
+        std::mem::take(&mut self.notifications)
+    }
+
+    pub fn take_completed_commands(&mut self) -> Vec<CompletedCommand> {
+        std::mem::take(&mut self.completed_commands)
+    }
+
+    /// Scroll the terminal viewport to the previous or next `OSC 133` prompt mark.
+    pub fn jump_prompt(&mut self, previous: bool) -> Option<i32> {
+        if self.prompts.is_empty() {
+            return None;
+        }
+        let current_top = -(self.term.grid().display_offset() as i32);
+        let target = if previous {
+            self.prompts
+                .iter()
+                .rev()
+                .map(|m| m.prompt_line)
+                .find(|&line| line < current_top)
+        } else {
+            self.prompts
+                .iter()
+                .map(|m| m.prompt_line)
+                .find(|&line| line > current_top)
+        }?;
+        let desired_offset = (-target).max(0) as usize;
+        let max_offset = self.term.grid().history_size();
+        let clamped = desired_offset.min(max_offset);
+        let cur_offset = self.term.grid().display_offset();
+        let delta = clamped as i32 - cur_offset as i32;
+        if delta != 0 {
+            self.term.scroll_display(Scroll::Delta(delta));
+            self.revision = self.revision.wrapping_add(1);
+        }
+        Some(target)
+    }
+
+    /// Extract the output text of the most recent command marked via `OSC 133;C..D`.
+    pub fn last_command_output(&self) -> Option<String> {
+        let mark = self
+            .prompts
+            .iter()
+            .rev()
+            .find(|m| m.output_start_line.is_some())?;
+        let start = mark.output_start_line?;
+        let end = mark
+            .output_end_line
+            .unwrap_or_else(|| self.term.grid().cursor.point.line.0);
+        if end < start {
+            return None;
+        }
+        let mut lines = Vec::new();
+        for ln in start..=end {
+            lines.push(self.line_text(Line(ln)).trim_end().to_owned());
+        }
+        while lines.last().is_some_and(|l| l.is_empty()) {
+            lines.pop();
+        }
+        (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
     pub fn line_text(&self, line: Line) -> String {
@@ -360,6 +591,16 @@ impl Screen {
                 Event::ColorRequest(i, f) if i < 269 => {
                     reply.push_str(&f(self.term.colors()[i].unwrap_or_else(|| palette(i))))
                 }
+                Event::Bell => {
+                    self.bell_triggered = true;
+                }
+                Event::ClipboardStore(_, text)
+                    if self.osc52_copy
+                        && !text.is_empty()
+                        && text.len() <= MAX_OSC52_CLIPBOARD_BYTES =>
+                {
+                    self.clipboard_writes.push(text);
+                }
                 _ => {}
             }
         }
@@ -400,6 +641,30 @@ impl Screen {
             Err("No matches".to_owned())
         }
     }
+}
+
+// Locate the byte index immediately after the next `OSC 133;...` sequence (`BEL` or `ST`)
+// starting at or after `from`.
+fn find_osc133_end(bytes: &[u8], from: usize) -> Option<usize> {
+    const PREFIX: &[u8] = b"\x1b]133;";
+    let mut i = from;
+    while i + PREFIX.len() <= bytes.len() {
+        if &bytes[i..i + PREFIX.len()] == PREFIX {
+            let mut j = i + PREFIX.len();
+            while j < bytes.len() {
+                if bytes[j] == 0x07 {
+                    return Some(j + 1);
+                }
+                if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                    return Some(j + 2);
+                }
+                j += 1;
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
 }
 
 // Vet's Catppuccin Mocha ANSI palette plus the xterm colour cube.

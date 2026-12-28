@@ -154,6 +154,7 @@ fn saved_host_store_persists_0600_forbids_plaintext_secrets_and_rejects_flag_inj
         auth_type: SshAuthType::Key,
         private_key_path: Some("~/.ssh/id_ed25519".to_owned()),
         has_keyring_secret: true,
+        tunnels: Vec::new(),
     };
     store.upsert(host.clone()).expect("upsert");
 
@@ -376,4 +377,55 @@ fn keyring_redaction_locked_unavailable_and_one_shot_temp_secret_staleness() {
         temp.take("host-1", "fp-v2", SecretKind::Passphrase)
             .is_err()
     );
+}
+
+#[test]
+fn ssh_tunnels_parse_validate_persist_and_build_strict_args() {
+    use vet_remote::{SshTunnel, SshTunnelKind, build_tunnel_ssh_args};
+
+    let t_local = SshTunnel::parse_spec("t1".to_owned(), "L 5432:127.0.0.1:5432").expect("local");
+    assert_eq!(t_local.kind, SshTunnelKind::Local);
+    assert_eq!(t_local.ssh_spec().unwrap(), "127.0.0.1:5432:127.0.0.1:5432");
+
+    let t_remote =
+        SshTunnel::parse_spec("t2".to_owned(), "R 0.0.0.0:8080:127.0.0.1:3000").expect("remote");
+    assert_eq!(t_remote.kind, SshTunnelKind::Remote);
+    assert_eq!(t_remote.ssh_spec().unwrap(), "0.0.0.0:8080:127.0.0.1:3000");
+
+    let t_socks = SshTunnel::parse_spec("t3".to_owned(), "D 1080").expect("socks");
+    assert_eq!(t_socks.kind, SshTunnelKind::Dynamic);
+    assert_eq!(t_socks.ssh_spec().unwrap(), "127.0.0.1:1080");
+
+    // Reject flag injection and port 0.
+    assert!(SshTunnel::parse_spec("bad1".to_owned(), "L 0:127.0.0.1:80").is_err());
+    assert!(SshTunnel::parse_spec("bad2".to_owned(), "L 8080:-oProxyCommand=x:80").is_err());
+
+    let dir = tempdir().expect("tempdir");
+    let mut store = SshHostStore::open(dir.path());
+    let host = SshHost {
+        id: "ssh-tun".to_owned(),
+        name: "Tunnel Box".to_owned(),
+        host: "10.0.0.5".to_owned(),
+        port: 2222,
+        username: "ops".to_owned(),
+        auth_type: SshAuthType::Key,
+        private_key_path: Some("~/.ssh/id_ed25519".to_owned()),
+        has_keyring_secret: false,
+        tunnels: vec![t_local.clone(), t_remote.clone(), t_socks.clone()],
+    };
+    store.upsert(host.clone()).expect("save with tunnels");
+
+    let reloaded = SshHostStore::open(dir.path());
+    let loaded = reloaded.get("ssh-tun").expect("reloaded host");
+    assert_eq!(loaded.tunnels.len(), 3);
+    assert_eq!(loaded.tunnels[0], t_local);
+    assert_eq!(loaded.tunnels[2], t_socks);
+
+    let known = dir.path().join("known_hosts");
+    let args = build_tunnel_ssh_args(loaded, &t_local, &known, Some(dir.path())).expect("args");
+    assert!(args.contains(&"-N".to_owned()));
+    assert!(args.contains(&"ExitOnForwardFailure=yes".to_owned()));
+    assert!(args.contains(&"-L".to_owned()));
+    assert!(args.contains(&"127.0.0.1:5432:127.0.0.1:5432".to_owned()));
+    assert!(args.contains(&"--".to_owned()));
 }

@@ -9,6 +9,48 @@ pub const MAX_SPANS_PER_IMAGE: usize = 16_384;
 const MAX_OSC_EDIT_PATH_BYTES: usize = 1000;
 const MAX_OSC_CWD_BYTES: usize = 4096;
 const MAX_PENDING_EDIT_REQUESTS: usize = 16;
+const MAX_PENDING_NOTIFICATIONS: usize = 16;
+const MAX_PENDING_PROMPT_EVENTS: usize = 128;
+const MAX_NOTIFICATION_TITLE_BYTES: usize = 128;
+const MAX_NOTIFICATION_BODY_BYTES: usize = 512;
+
+/// Notification emitted via `OSC 9;<msg>` or `OSC 777;notify;<title>;<body>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TerminalNotification {
+    pub title: Option<String>,
+    pub body: String,
+}
+
+/// Semantic prompt event emitted via `OSC 133` shell integration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptEvent {
+    /// `OSC 133;A` — prompt start.
+    PromptStart,
+    /// `OSC 133;B` — command input start (end of prompt).
+    CommandStart,
+    /// `OSC 133;C` — command execution / output start.
+    OutputStart,
+    /// `OSC 133;D[;exit_code]` — command finished.
+    CommandFinished(Option<i32>),
+}
+
+/// Recorded prompt / command span anchored to scrolling terminal grid lines.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptMark {
+    pub prompt_line: i32,
+    pub command_line: Option<i32>,
+    pub output_start_line: Option<i32>,
+    pub output_end_line: Option<i32>,
+    pub exit_code: Option<i32>,
+    pub duration_ms: Option<u64>,
+}
+
+/// Summary of a command completed via `OSC 133;D`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompletedCommand {
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+}
 
 /// Validated edit request received via Vet's `OSC 999` terminal integration (`e` helper).
 /// Pure data — callers must still validate origin, workspace boundaries, and sensitive paths.
@@ -34,6 +76,8 @@ pub struct ImageSpan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TerminalImage {
     pub id: u64,
+    /// Optional Kitty Graphics Protocol image id (`i=<id>`) for targeted deletion (`a=d,d=i`).
+    pub kitty_id: Option<u32>,
     /// Grid line index (0 = top of current viewport, negative = scrollback history).
     pub anchor_line: i32,
     pub anchor_col: usize,
@@ -61,6 +105,8 @@ pub struct SixelObserver {
     pub completed: Vec<DecodedSixel>,
     pub edit_requests: Vec<OscEditRequest>,
     pub reported_cwd: Option<PathBuf>,
+    pub notifications: Vec<TerminalNotification>,
+    pub prompt_events: Vec<PromptEvent>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -97,6 +143,8 @@ impl Default for SixelObserver {
             completed: Vec::new(),
             edit_requests: Vec::new(),
             reported_cwd: None,
+            notifications: Vec::new(),
+            prompt_events: Vec::new(),
         }
     }
 }
@@ -175,52 +223,61 @@ impl SixelObserver {
     }
 
     fn build_spans(&self) -> Vec<ImageSpan> {
-        let mut row_spans: Vec<ImageSpan> = Vec::new();
-        for y in 0..self.max_y {
-            let row_offset = y * self.width_stride;
-            let mut x = 0usize;
-            while x < self.max_x {
-                let Some((r, g, b)) = self.pixels[row_offset + x] else {
-                    x += 1;
-                    continue;
-                };
-                let start_x = x;
-                x += 1;
-                while x < self.max_x && self.pixels[row_offset + x] == Some((r, g, b)) {
-                    x += 1;
-                }
-                row_spans.push(ImageSpan {
-                    x: start_x as u16,
-                    y: y as u16,
-                    w: (x - start_x) as u16,
-                    h: 1,
-                    r,
-                    g,
-                    b,
-                });
-                if row_spans.len() >= MAX_SPANS_PER_IMAGE {
-                    return row_spans;
-                }
-            }
-        }
-        // Vertically merge identical-x/w/color spans on adjacent rows for compact rendering.
-        let mut merged: Vec<ImageSpan> = Vec::with_capacity(row_spans.len());
-        for span in row_spans {
-            if let Some(prev) = merged.iter_mut().rev().take(64).find(|p| {
-                p.x == span.x
-                    && p.w == span.w
-                    && p.r == span.r
-                    && p.g == span.g
-                    && p.b == span.b
-                    && p.y + p.h == span.y
-            }) {
-                prev.h = prev.h.saturating_add(1);
-            } else {
-                merged.push(span);
-            }
-        }
-        merged
+        spans_from_rgb_grid(self.max_x, self.max_y, self.width_stride, &self.pixels)
     }
+}
+
+pub(crate) fn spans_from_rgb_grid(
+    width: usize,
+    height: usize,
+    stride: usize,
+    pixels: &[Option<(u8, u8, u8)>],
+) -> Vec<ImageSpan> {
+    let mut row_spans: Vec<ImageSpan> = Vec::new();
+    for y in 0..height {
+        let row_offset = y * stride;
+        let mut x = 0usize;
+        while x < width {
+            let Some((r, g, b)) = pixels.get(row_offset + x).copied().flatten() else {
+                x += 1;
+                continue;
+            };
+            let start_x = x;
+            x += 1;
+            while x < width && pixels.get(row_offset + x).copied().flatten() == Some((r, g, b)) {
+                x += 1;
+            }
+            row_spans.push(ImageSpan {
+                x: start_x as u16,
+                y: y as u16,
+                w: (x - start_x) as u16,
+                h: 1,
+                r,
+                g,
+                b,
+            });
+            if row_spans.len() >= MAX_SPANS_PER_IMAGE {
+                return row_spans;
+            }
+        }
+    }
+    // Vertically merge identical-x/w/color spans on adjacent rows for compact rendering.
+    let mut merged: Vec<ImageSpan> = Vec::with_capacity(row_spans.len());
+    for span in row_spans {
+        if let Some(prev) = merged.iter_mut().rev().take(64).find(|p| {
+            p.x == span.x
+                && p.w == span.w
+                && p.r == span.r
+                && p.g == span.g
+                && p.b == span.b
+                && p.y + p.h == span.y
+        }) {
+            prev.h = prev.h.saturating_add(1);
+        } else {
+            merged.push(span);
+        }
+    }
+    merged
 }
 
 impl Perform for SixelObserver {
@@ -343,6 +400,63 @@ impl Perform for SixelObserver {
                 }
                 return;
             }
+            [b"9", msg] => {
+                // Plain desktop notification `OSC 9;<message>` (distinct from `9;9;<cwd>` and `9;4;<progress>`).
+                if self.notifications.len() < MAX_PENDING_NOTIFICATIONS
+                    && let Some(body) = sanitize_notification_text(msg, MAX_NOTIFICATION_BODY_BYTES)
+                {
+                    self.notifications
+                        .push(TerminalNotification { title: None, body });
+                }
+                return;
+            }
+            [b"777", b"notify", title, body @ ..] => {
+                if self.notifications.len() < MAX_PENDING_NOTIFICATIONS {
+                    let joined_body = body.join(&b';');
+                    if joined_body.is_empty() {
+                        if let Some(text) =
+                            sanitize_notification_text(title, MAX_NOTIFICATION_BODY_BYTES)
+                        {
+                            self.notifications.push(TerminalNotification {
+                                title: None,
+                                body: text,
+                            });
+                        }
+                    } else if let Some(body_text) =
+                        sanitize_notification_text(&joined_body, MAX_NOTIFICATION_BODY_BYTES)
+                    {
+                        let title_text =
+                            sanitize_notification_text(title, MAX_NOTIFICATION_TITLE_BYTES);
+                        self.notifications.push(TerminalNotification {
+                            title: title_text,
+                            body: body_text,
+                        });
+                    }
+                }
+                return;
+            }
+            [b"133", kind, rest @ ..] => {
+                if self.prompt_events.len() < MAX_PENDING_PROMPT_EVENTS {
+                    let event = match *kind {
+                        b"A" => Some(PromptEvent::PromptStart),
+                        b"B" => Some(PromptEvent::CommandStart),
+                        b"C" => Some(PromptEvent::OutputStart),
+                        b"D" => {
+                            let exit_code = rest
+                                .first()
+                                .and_then(|raw| std::str::from_utf8(raw).ok())
+                                .and_then(|s| s.split(';').next())
+                                .and_then(|s| s.trim().parse::<i32>().ok());
+                            Some(PromptEvent::CommandFinished(exit_code))
+                        }
+                        _ => None,
+                    };
+                    if let Some(ev) = event {
+                        self.prompt_events.push(ev);
+                    }
+                }
+                return;
+            }
             _ => {}
         }
         if params.first().copied() != Some(b"999") {
@@ -369,6 +483,20 @@ impl Perform for SixelObserver {
             self.edit_requests.push(req);
         }
     }
+}
+
+fn sanitize_notification_text(raw: &[u8], max_bytes: usize) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    let slice = &raw[..raw.len().min(max_bytes)];
+    let text = String::from_utf8_lossy(slice);
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn parse_osc_edit_target(raw: &str) -> Option<OscEditRequest> {

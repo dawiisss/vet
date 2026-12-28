@@ -1,8 +1,8 @@
 use std::{
     fmt, fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 const MAX_DIFF_BYTES: usize = 512 * 1024;
@@ -121,11 +121,31 @@ pub struct DiffLine {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GitStash {
+    pub index: usize,
+    pub reference: String,
+    pub branch: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffHunk {
+    pub index: usize,
+    pub header: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    /// Complete unified diff patch (`file headers + hunk lines + trailing newline`)
+    /// suitable for `git apply [--cached] [--reverse] -`.
+    pub patch: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitDiff {
     pub path: String,
     pub staged: bool,
     pub untracked: bool,
     pub lines: Vec<DiffLine>,
+    pub hunks: Vec<DiffHunk>,
     pub added: usize,
     pub removed: usize,
     pub is_binary: bool,
@@ -171,6 +191,49 @@ fn run_git(cwd: &Path, args: &[&str]) -> Result<Vec<u8>, GitError> {
 fn run_git_owned(cwd: &Path, args: &[String]) -> Result<Vec<u8>, GitError> {
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     run_git(cwd, &refs)
+}
+
+fn run_git_with_stdin(cwd: &Path, args: &[&str], stdin_bytes: &[u8]) -> Result<Vec<u8>, GitError> {
+    let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .arg("--literal-pathspecs")
+        .args(args)
+        .current_dir(cwd)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_bytes)
+            .map_err(|e| GitError::CommandFailed(format!("git stdin write failed: {e}")))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| GitError::GitUnavailable(e.to_string()))?;
+    if output.status.success() {
+        return Ok(output.stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    let msg = if stderr.is_empty() {
+        format!(
+            "git {} failed ({})",
+            args.first().copied().unwrap_or(""),
+            output.status
+        )
+    } else {
+        stderr
+    };
+    Err(GitError::CommandFailed(msg))
 }
 
 pub fn git_repo_root(dir: &Path) -> Result<PathBuf, GitError> {
@@ -420,6 +483,178 @@ pub fn git_checkout(repo_root: &Path, branch: &str) -> Result<(), GitError> {
     Ok(())
 }
 
+fn validate_branch_name(branch: &str) -> Result<&str, GitError> {
+    let name = branch.trim();
+    if name.is_empty()
+        || name.starts_with('-')
+        || name.contains("..")
+        || name.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(GitError::CommandFailed("Invalid branch name".to_owned()));
+    }
+    Ok(name)
+}
+
+pub fn git_create_branch(repo_root: &Path, branch: &str, checkout: bool) -> Result<(), GitError> {
+    let name = validate_branch_name(branch)?;
+    if checkout {
+        run_git(repo_root, &["checkout", "-b", name])?;
+    } else {
+        run_git(repo_root, &["branch", name])?;
+    }
+    Ok(())
+}
+
+pub fn git_delete_branch(repo_root: &Path, branch: &str, force: bool) -> Result<(), GitError> {
+    let name = validate_branch_name(branch)?;
+    let flag = if force { "-D" } else { "-d" };
+    run_git(repo_root, &["branch", flag, name])?;
+    Ok(())
+}
+
+pub fn git_stash_list(repo_root: &Path) -> Result<Vec<GitStash>, GitError> {
+    let out = run_git(repo_root, &["stash", "list", "--format=%gd%x1f%gs%x00"])?;
+    let mut stashes = Vec::new();
+    for (idx, rec) in out.split(|&b| b == 0).enumerate() {
+        let trimmed = rec.strip_prefix(b"\n").unwrap_or(rec);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parts: Vec<String> = trimmed
+            .split(|&b| b == 0x1f)
+            .map(|f| String::from_utf8_lossy(f).into_owned())
+            .collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let reference = parts[0].trim().to_owned();
+        let raw_msg = parts[1].trim();
+        let (branch, message) = if let Some((prefix, rest)) = raw_msg.split_once(": ") {
+            let b = prefix
+                .strip_prefix("WIP on ")
+                .or_else(|| prefix.strip_prefix("On "))
+                .unwrap_or(prefix)
+                .trim()
+                .to_owned();
+            (b, rest.trim().to_owned())
+        } else {
+            (String::new(), raw_msg.to_owned())
+        };
+        stashes.push(GitStash {
+            index: idx,
+            reference,
+            branch,
+            message,
+        });
+    }
+    Ok(stashes)
+}
+
+pub fn git_stash_push(
+    repo_root: &Path,
+    message: Option<&str>,
+    include_untracked: bool,
+) -> Result<String, GitError> {
+    let mut args = vec!["stash".to_owned(), "push".to_owned()];
+    if include_untracked {
+        args.push("--include-untracked".to_owned());
+    }
+    if let Some(msg) = message.map(str::trim).filter(|m| !m.is_empty()) {
+        args.push("-m".to_owned());
+        args.push(msg.to_owned());
+    }
+    let out = run_git_owned(repo_root, &args)?;
+    let summary = String::from_utf8_lossy(&out)
+        .lines()
+        .next()
+        .unwrap_or("Stashed changes")
+        .trim()
+        .to_owned();
+    Ok(if summary.is_empty() {
+        "Stashed changes".to_owned()
+    } else {
+        summary
+    })
+}
+
+pub fn git_stash_pop(repo_root: &Path, index: usize) -> Result<String, GitError> {
+    let stash_ref = format!("stash@{{{index}}}");
+    let out = run_git(repo_root, &["stash", "pop", &stash_ref])?;
+    let summary = String::from_utf8_lossy(&out)
+        .lines()
+        .next()
+        .unwrap_or("Popped stash")
+        .trim()
+        .to_owned();
+    Ok(if summary.is_empty() {
+        format!("Popped {stash_ref}")
+    } else {
+        summary
+    })
+}
+
+pub fn git_stash_apply(repo_root: &Path, index: usize) -> Result<String, GitError> {
+    let stash_ref = format!("stash@{{{index}}}");
+    let out = run_git(repo_root, &["stash", "apply", &stash_ref])?;
+    let summary = String::from_utf8_lossy(&out)
+        .lines()
+        .next()
+        .unwrap_or("Applied stash")
+        .trim()
+        .to_owned();
+    Ok(if summary.is_empty() {
+        format!("Applied {stash_ref}")
+    } else {
+        summary
+    })
+}
+
+pub fn git_stash_drop(repo_root: &Path, index: usize) -> Result<String, GitError> {
+    let stash_ref = format!("stash@{{{index}}}");
+    let out = run_git(repo_root, &["stash", "drop", &stash_ref])?;
+    let summary = String::from_utf8_lossy(&out)
+        .lines()
+        .next()
+        .unwrap_or("Dropped stash")
+        .trim()
+        .to_owned();
+    Ok(if summary.is_empty() {
+        format!("Dropped {stash_ref}")
+    } else {
+        summary
+    })
+}
+
+/// Stage a single unified diff hunk patch into the Git index.
+pub fn git_stage_hunk(repo_root: &Path, patch: &str) -> Result<(), GitError> {
+    run_git_with_stdin(
+        repo_root,
+        &["apply", "--cached", "--whitespace=nowarn", "-"],
+        patch.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// Unstage a single unified diff hunk patch from the Git index.
+pub fn git_unstage_hunk(repo_root: &Path, patch: &str) -> Result<(), GitError> {
+    run_git_with_stdin(
+        repo_root,
+        &["apply", "--cached", "--reverse", "--whitespace=nowarn", "-"],
+        patch.as_bytes(),
+    )?;
+    Ok(())
+}
+
+/// Discard a single unified diff hunk patch from the working tree.
+pub fn git_discard_hunk(repo_root: &Path, patch: &str) -> Result<(), GitError> {
+    run_git_with_stdin(
+        repo_root,
+        &["apply", "--reverse", "--whitespace=nowarn", "-"],
+        patch.as_bytes(),
+    )?;
+    Ok(())
+}
+
 pub fn git_pull(repo_root: &Path) -> Result<String, GitError> {
     let out = run_git(repo_root, &["pull", "--ff-only"])?;
     let summary = String::from_utf8_lossy(&out)
@@ -522,6 +757,10 @@ pub fn git_diff(
     let mut removed = 0usize;
     let mut is_binary = false;
 
+    let mut file_headers: Vec<&str> = Vec::new();
+    let mut hunks: Vec<DiffHunk> = Vec::new();
+    let mut current_hunk: Option<(usize, String, usize, Vec<&str>)> = None;
+
     for raw_line in text.lines() {
         if raw_line.starts_with("Binary files ") || raw_line == "GIT binary patch" {
             is_binary = true;
@@ -534,21 +773,71 @@ pub fn git_diff(
             || raw_line.starts_with("deleted file ")
             || raw_line.starts_with("rename ")
         {
+            if current_hunk.is_none() {
+                file_headers.push(raw_line);
+            }
             DiffLineKind::Header
         } else if raw_line.starts_with("@@") {
+            let line_idx = lines.len();
+            if let Some((idx, header, start_line, body)) = current_hunk.take() {
+                let mut patch = String::new();
+                for h in &file_headers {
+                    patch.push_str(h);
+                    patch.push('\n');
+                }
+                for b in body {
+                    patch.push_str(b);
+                    patch.push('\n');
+                }
+                hunks.push(DiffHunk {
+                    index: idx,
+                    header,
+                    start_line,
+                    end_line: line_idx.saturating_sub(1),
+                    patch,
+                });
+            }
+            current_hunk = Some((hunks.len(), raw_line.to_owned(), line_idx, vec![raw_line]));
             DiffLineKind::Hunk
         } else if raw_line.starts_with('+') {
             added += 1;
+            if let Some((_, _, _, body)) = &mut current_hunk {
+                body.push(raw_line);
+            }
             DiffLineKind::Added
         } else if raw_line.starts_with('-') {
             removed += 1;
+            if let Some((_, _, _, body)) = &mut current_hunk {
+                body.push(raw_line);
+            }
             DiffLineKind::Removed
         } else {
+            if let Some((_, _, _, body)) = &mut current_hunk {
+                body.push(raw_line);
+            }
             DiffLineKind::Context
         };
         lines.push(DiffLine {
             kind,
             text: raw_line.to_owned(),
+        });
+    }
+    if let Some((idx, header, start_line, body)) = current_hunk.take() {
+        let mut patch = String::new();
+        for h in &file_headers {
+            patch.push_str(h);
+            patch.push('\n');
+        }
+        for b in body {
+            patch.push_str(b);
+            patch.push('\n');
+        }
+        hunks.push(DiffHunk {
+            index: idx,
+            header,
+            start_line,
+            end_line: lines.len().saturating_sub(1),
+            patch,
         });
     }
 
@@ -557,6 +846,11 @@ pub fn git_diff(
         staged,
         untracked: false,
         lines,
+        hunks: if is_binary || truncated {
+            Vec::new()
+        } else {
+            hunks
+        },
         added,
         removed,
         is_binary,
@@ -602,6 +896,7 @@ fn diff_untracked_file(repo_root: &Path, rel_path: &str) -> Result<GitDiff, GitE
                 kind: DiffLineKind::Header,
                 text: format!("Binary untracked file ({total} bytes)"),
             }],
+            hunks: Vec::new(),
             added: 0,
             removed: 0,
             is_binary: true,
@@ -632,6 +927,7 @@ fn diff_untracked_file(repo_root: &Path, rel_path: &str) -> Result<GitDiff, GitE
         staged: false,
         untracked: true,
         lines,
+        hunks: Vec::new(),
         added,
         removed: 0,
         is_binary: false,

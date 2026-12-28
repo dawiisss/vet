@@ -77,6 +77,8 @@ struct EditRecord {
     new_text: String,
     before_selection: Selection,
     after_selection: Selection,
+    before_extras: Vec<Selection>,
+    after_extras: Vec<Selection>,
     before_rev: Revision,
     after_rev: Revision,
 }
@@ -88,6 +90,7 @@ pub struct Document {
     line_ending: LineEnding,
     lines: Vec<String>,
     selection: Selection,
+    extra_selections: Vec<Selection>,
     preferred_grapheme_col: Option<usize>,
     revision: Revision,
     max_revision: Revision,
@@ -119,6 +122,7 @@ impl Document {
             line_ending,
             lines,
             selection: Selection::caret(Position::new(0, 0)),
+            extra_selections: Vec::new(),
             preferred_grapheme_col: None,
             revision: initial,
             max_revision: initial,
@@ -189,8 +193,140 @@ impl Document {
         self.selection
     }
 
+    pub fn extra_selections(&self) -> &[Selection] {
+        &self.extra_selections
+    }
+
+    pub fn has_extra_cursors(&self) -> bool {
+        !self.extra_selections.is_empty()
+    }
+
+    pub fn clear_extra_cursors(&mut self) {
+        self.extra_selections.clear();
+    }
+
+    /// Return all active selections (primary + extras), ordered by document start position.
+    pub fn all_selections(&self) -> Vec<Selection> {
+        let mut all = Vec::with_capacity(1 + self.extra_selections.len());
+        all.push(self.selection);
+        all.extend_from_slice(&self.extra_selections);
+        all.sort_by_key(|s| s.ordered());
+        all
+    }
+
     pub fn cursor(&self) -> Position {
         self.selection.head
+    }
+
+    /// Jump to a 1-based line and optional 1-based grapheme column, clearing extra cursors.
+    pub fn goto_line_col(&mut self, line_1based: usize, col_1based: Option<usize>) {
+        let line_idx = line_1based
+            .saturating_sub(1)
+            .min(self.lines.len().saturating_sub(1));
+        let col_byte = match col_1based {
+            Some(c) => grapheme_index_to_byte(&self.lines[line_idx], c.saturating_sub(1)),
+            None => 0,
+        };
+        self.extra_selections.clear();
+        self.preferred_grapheme_col = None;
+        self.selection = Selection::caret(Position::new(line_idx, col_byte));
+    }
+
+    /// Find the matching bracket pair `()`, `[]`, `{}` adjacent to the primary caret.
+    /// Returns `(bracket_at_caret, matching_bracket)` as byte-aligned `Position`s.
+    pub fn matching_bracket(&self) -> Option<(Position, Position)> {
+        let pos = self.cursor();
+        let line = self.lines.get(pos.line)?;
+        // Check character at caret first, then immediately before caret.
+        let mut candidates: Vec<(Position, char)> = Vec::with_capacity(2);
+        if pos.col < line.len()
+            && let Some(ch) = line[pos.col..].chars().next()
+            && is_bracket(ch)
+        {
+            candidates.push((pos, ch));
+        }
+        if pos.col > 0 {
+            let prev = prev_grapheme(line, pos.col);
+            if let Some(ch) = line[prev..pos.col].chars().next()
+                && is_bracket(ch)
+            {
+                candidates.push((Position::new(pos.line, prev), ch));
+            }
+        }
+        for (start, ch) in candidates {
+            if let Some(partner) = find_matching_bracket(&self.lines, start, ch) {
+                return Some((start, partner));
+            }
+        }
+        None
+    }
+
+    /// VS Code-style `Ctrl+D`: if the primary selection is empty, select the word under
+    /// the caret; otherwise find the next occurrence of the primary selection and add it
+    /// as an additional cursor/selection.
+    pub fn add_next_occurrence(&mut self) -> bool {
+        if self.selection.is_empty() {
+            let pos = self.cursor();
+            let Some((start, end)) = word_range_at(&self.lines, pos) else {
+                return false;
+            };
+            self.selection = Selection {
+                anchor: start,
+                head: end,
+            };
+            self.preferred_grapheme_col = None;
+            return true;
+        }
+        let Some(needle) = self.selected_text() else {
+            return false;
+        };
+        if needle.is_empty() || needle.contains('\n') {
+            return false;
+        }
+        let mut existing: Vec<(Position, Position)> = self
+            .all_selections()
+            .into_iter()
+            .map(Selection::ordered)
+            .collect();
+        existing.sort();
+
+        // Start searching right after the last added selection (or primary if none).
+        let search_anchor = self
+            .extra_selections
+            .last()
+            .copied()
+            .unwrap_or(self.selection)
+            .ordered()
+            .1;
+        let line_count = self.lines.len();
+        for offset in 0..=line_count {
+            let idx = (search_anchor.line + offset) % line_count;
+            let line = &self.lines[idx];
+            let mut from = if offset == 0 {
+                search_anchor.col.min(line.len())
+            } else {
+                0
+            };
+            while let Some(rel) = line[from..].find(&needle) {
+                let b_start = from + rel;
+                let b_end = b_start + needle.len();
+                let cand = (Position::new(idx, b_start), Position::new(idx, b_end));
+                let overlaps = existing.iter().any(|&(s, e)| !(cand.1 <= s || cand.0 >= e));
+                if !overlaps {
+                    self.extra_selections.push(Selection {
+                        anchor: cand.0,
+                        head: cand.1,
+                    });
+                    self.preferred_grapheme_col = None;
+                    return true;
+                }
+                from = next_grapheme(line, b_start);
+                if from >= line.len() {
+                    break;
+                }
+            }
+        }
+        false
     }
 
     /// 1-based line and grapheme column for status display.
@@ -241,6 +377,7 @@ impl Document {
     pub fn set_cursor(&mut self, pos: Position, extend_selection: bool) {
         let pos = self.clamp_pos(pos);
         self.preferred_grapheme_col = None;
+        self.extra_selections.clear();
         if extend_selection {
             self.selection.head = pos;
         } else {
@@ -252,6 +389,7 @@ impl Document {
         let last_line = self.lines.len().saturating_sub(1);
         let last_col = self.lines[last_line].len();
         self.preferred_grapheme_col = None;
+        self.extra_selections.clear();
         self.selection = Selection {
             anchor: Position::new(0, 0),
             head: Position::new(last_line, last_col),
@@ -268,12 +406,23 @@ impl Document {
 
     pub fn move_left(&mut self, extend: bool) {
         self.preferred_grapheme_col = None;
-        if !extend && !self.selection.is_empty() {
-            let (start, _) = self.selection.ordered();
-            self.selection = Selection::caret(start);
-            return;
+        self.selection = self.step_selection_left(self.selection, extend);
+        if !self.extra_selections.is_empty() {
+            let mut next_extras = Vec::with_capacity(self.extra_selections.len());
+            for sel in self.extra_selections.clone() {
+                next_extras.push(self.step_selection_left(sel, extend));
+            }
+            self.extra_selections = next_extras;
+            self.dedup_selections();
         }
-        let cur = self.selection.head;
+    }
+
+    fn step_selection_left(&self, sel: Selection, extend: bool) -> Selection {
+        if !extend && !sel.is_empty() {
+            let (start, _) = sel.ordered();
+            return Selection::caret(start);
+        }
+        let cur = sel.head;
         let next = if cur.col > 0 {
             Position::new(cur.line, prev_grapheme(&self.lines[cur.line], cur.col))
         } else if cur.line > 0 {
@@ -281,17 +430,35 @@ impl Document {
         } else {
             cur
         };
-        self.apply_move(next, extend);
+        if extend {
+            Selection {
+                anchor: sel.anchor,
+                head: next,
+            }
+        } else {
+            Selection::caret(next)
+        }
     }
 
     pub fn move_right(&mut self, extend: bool) {
         self.preferred_grapheme_col = None;
-        if !extend && !self.selection.is_empty() {
-            let (_, end) = self.selection.ordered();
-            self.selection = Selection::caret(end);
-            return;
+        self.selection = self.step_selection_right(self.selection, extend);
+        if !self.extra_selections.is_empty() {
+            let mut next_extras = Vec::with_capacity(self.extra_selections.len());
+            for sel in self.extra_selections.clone() {
+                next_extras.push(self.step_selection_right(sel, extend));
+            }
+            self.extra_selections = next_extras;
+            self.dedup_selections();
         }
-        let cur = self.selection.head;
+    }
+
+    fn step_selection_right(&self, sel: Selection, extend: bool) -> Selection {
+        if !extend && !sel.is_empty() {
+            let (_, end) = sel.ordered();
+            return Selection::caret(end);
+        }
+        let cur = sel.head;
         let line_len = self.lines[cur.line].len();
         let next = if cur.col < line_len {
             Position::new(cur.line, next_grapheme(&self.lines[cur.line], cur.col))
@@ -300,7 +467,14 @@ impl Document {
         } else {
             cur
         };
-        self.apply_move(next, extend);
+        if extend {
+            Selection {
+                anchor: sel.anchor,
+                head: next,
+            }
+        } else {
+            Selection::caret(next)
+        }
     }
 
     pub fn move_word_left(&mut self, extend: bool) {
@@ -416,15 +590,49 @@ impl Document {
     }
 
     pub fn insert_text(&mut self, text: &str) {
-        if text.is_empty() && self.selection.is_empty() {
+        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+        if !self.extra_selections.is_empty() {
+            if clean.is_empty()
+                && self.selection.is_empty()
+                && self.extra_selections.iter().all(|s| s.is_empty())
+            {
+                return;
+            }
+            let ranges: Vec<(Position, Position, String)> = self
+                .all_selections()
+                .into_iter()
+                .map(|s| {
+                    let (a, b) = s.ordered();
+                    (a, b, clean.clone())
+                })
+                .collect();
+            self.commit_multi_edits(&ranges);
             return;
         }
-        let clean = text.replace("\r\n", "\n").replace('\r', "\n");
+        if clean.is_empty() && self.selection.is_empty() {
+            return;
+        }
         let (start, end) = self.selection.ordered();
         self.commit_edit(start, end, &clean);
     }
 
     pub fn insert_newline(&mut self) {
+        if !self.extra_selections.is_empty() {
+            let ranges: Vec<(Position, Position, String)> = self
+                .all_selections()
+                .into_iter()
+                .map(|s| {
+                    let (start, end) = s.ordered();
+                    let indent: String = self.lines[start.line][..start.col]
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .collect();
+                    (start, end, format!("\n{indent}"))
+                })
+                .collect();
+            self.commit_multi_edits(&ranges);
+            return;
+        }
         let (start, end) = self.selection.ordered();
         // Preserve leading whitespace indentation on Enter.
         let indent: String = self.lines[start.line][..start.col]
@@ -442,6 +650,33 @@ impl Document {
     }
 
     pub fn backspace(&mut self) {
+        if !self.extra_selections.is_empty() {
+            let ranges: Vec<(Position, Position, String)> = self
+                .all_selections()
+                .into_iter()
+                .filter_map(|s| {
+                    let (start, end) = s.ordered();
+                    if start != end {
+                        Some((start, end, String::new()))
+                    } else if start.col > 0 {
+                        let prev = Position::new(
+                            start.line,
+                            prev_grapheme(&self.lines[start.line], start.col),
+                        );
+                        Some((prev, start, String::new()))
+                    } else if start.line > 0 {
+                        let prev = Position::new(start.line - 1, self.lines[start.line - 1].len());
+                        Some((prev, start, String::new()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !ranges.is_empty() {
+                self.commit_multi_edits(&ranges);
+            }
+            return;
+        }
         let (start, end) = self.selection.ordered();
         if start != end {
             self.commit_edit(start, end, "");
@@ -460,6 +695,33 @@ impl Document {
     }
 
     pub fn delete(&mut self) {
+        if !self.extra_selections.is_empty() {
+            let ranges: Vec<(Position, Position, String)> = self
+                .all_selections()
+                .into_iter()
+                .filter_map(|s| {
+                    let (start, end) = s.ordered();
+                    if start != end {
+                        Some((start, end, String::new()))
+                    } else if start.col < self.lines[start.line].len() {
+                        let next = Position::new(
+                            start.line,
+                            next_grapheme(&self.lines[start.line], start.col),
+                        );
+                        Some((start, next, String::new()))
+                    } else if start.line + 1 < self.lines.len() {
+                        let next = Position::new(start.line + 1, 0);
+                        Some((start, next, String::new()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !ranges.is_empty() {
+                self.commit_multi_edits(&ranges);
+            }
+            return;
+        }
         let (start, end) = self.selection.ordered();
         if start != end {
             self.commit_edit(start, end, "");
@@ -484,6 +746,7 @@ impl Document {
         };
         let _ = self.replace_raw(record.start, record.new_end, &record.old_text);
         self.selection = record.before_selection;
+        self.extra_selections = record.before_extras.clone();
         self.preferred_grapheme_col = None;
         self.revision = record.before_rev;
         self.redo_stack.push(record);
@@ -496,6 +759,7 @@ impl Document {
         };
         let _ = self.replace_raw(record.start, record.old_end, &record.new_text);
         self.selection = record.after_selection;
+        self.extra_selections = record.after_extras.clone();
         self.preferred_grapheme_col = None;
         self.revision = record.after_rev;
         self.undo_stack.push(record);
@@ -710,6 +974,7 @@ impl Document {
 
     fn commit_edit(&mut self, start: Position, end: Position, new_text: &str) {
         let before_selection = self.selection;
+        let before_extras = self.extra_selections.clone();
         let before_rev = self.revision;
         let old_text = self.slice_range(start, end);
         let new_end = self.replace_raw(start, end, new_text);
@@ -718,6 +983,7 @@ impl Document {
         self.max_revision = after_rev;
         self.revision = after_rev;
         self.selection = after_selection;
+        self.extra_selections.clear();
         self.preferred_grapheme_col = None;
         self.redo_stack.clear();
         self.undo_stack.push(EditRecord {
@@ -728,9 +994,117 @@ impl Document {
             new_text: new_text.to_owned(),
             before_selection,
             after_selection,
+            before_extras,
+            after_extras: Vec::new(),
             before_rev,
             after_rev,
         });
+    }
+
+    /// Apply multiple non-overlapping edits atomically as a single undoable transaction,
+    /// keeping every cursor updated at its post-edit position.
+    fn commit_multi_edits(&mut self, edits: &[(Position, Position, String)]) {
+        if edits.is_empty() {
+            return;
+        }
+        let mut sorted = edits.to_vec();
+        sorted.sort_by_key(|(s, e, _)| (*s, *e));
+        // Merge overlapping edit spans safely.
+        let mut merged: Vec<(Position, Position, String)> = Vec::with_capacity(sorted.len());
+        for (s, e, text) in sorted {
+            if let Some(last) = merged.last_mut()
+                && s < last.1
+            {
+                if e > last.1 {
+                    last.1 = e;
+                }
+                continue;
+            }
+            merged.push((s, e, text));
+        }
+
+        let before_selection = self.selection;
+        let before_extras = self.extra_selections.clone();
+        let before_rev = self.revision;
+
+        let span_start = merged.first().expect("non-empty").0;
+        let span_old_end = merged.last().expect("non-empty").1;
+        let old_span_text = self.slice_range(span_start, span_old_end);
+
+        // Compute new caret positions top-to-bottom as we track line/col deltas,
+        // while mutating lines cleanly from bottom to top.
+        let mut line_delta: isize = 0;
+        let mut same_line_col_delta: isize = 0;
+        let mut prev_old_end_line: Option<usize> = None;
+        let mut new_carets: Vec<Selection> = Vec::with_capacity(merged.len());
+
+        for (s, e, text) in &merged {
+            let adj_start_line = s.line.saturating_add_signed(line_delta);
+            let adj_start_col = if prev_old_end_line == Some(s.line) {
+                s.col.saturating_add_signed(same_line_col_delta)
+            } else {
+                s.col
+            };
+            let ins_lines: Vec<&str> = text.split('\n').collect();
+            let caret = if ins_lines.len() == 1 {
+                Position::new(adj_start_line, adj_start_col + ins_lines[0].len())
+            } else {
+                Position::new(
+                    adj_start_line + ins_lines.len() - 1,
+                    ins_lines.last().unwrap_or(&"").len(),
+                )
+            };
+            new_carets.push(Selection::caret(caret));
+
+            let removed_lines = (e.line - s.line) as isize;
+            let added_lines = (ins_lines.len() - 1) as isize;
+            line_delta += added_lines - removed_lines;
+            same_line_col_delta = caret.col as isize - e.col as isize;
+            prev_old_end_line = Some(e.line);
+        }
+
+        for (s, e, text) in merged.iter().rev() {
+            let _ = self.replace_raw(*s, *e, text);
+        }
+
+        let span_new_end = new_carets.last().expect("non-empty").head;
+        let new_span_text = self.slice_range(span_start, span_new_end);
+
+        // Keep primary cursor at the caret corresponding to the first cursor, rest as extras.
+        let after_selection = new_carets.first().copied().unwrap_or(self.selection);
+        let after_extras: Vec<Selection> = new_carets.into_iter().skip(1).collect();
+        let after_rev = self.max_revision.next();
+        self.max_revision = after_rev;
+        self.revision = after_rev;
+        self.selection = after_selection;
+        self.extra_selections = after_extras.clone();
+        self.preferred_grapheme_col = None;
+        self.redo_stack.clear();
+        self.undo_stack.push(EditRecord {
+            start: span_start,
+            old_end: span_old_end,
+            new_end: span_new_end,
+            old_text: old_span_text,
+            new_text: new_span_text,
+            before_selection,
+            after_selection,
+            before_extras,
+            after_extras,
+            before_rev,
+            after_rev,
+        });
+    }
+
+    fn dedup_selections(&mut self) {
+        let primary = self.selection.ordered();
+        let mut kept: Vec<Selection> = Vec::with_capacity(self.extra_selections.len());
+        for sel in self.extra_selections.drain(..) {
+            let ord = sel.ordered();
+            if ord != primary && !kept.iter().any(|k| k.ordered() == ord) {
+                kept.push(sel);
+            }
+        }
+        self.extra_selections = kept;
     }
 
     fn slice_range(&self, start: Position, end: Position) -> String {
@@ -770,6 +1144,106 @@ impl Document {
 
 fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
+}
+
+fn is_bracket(c: char) -> bool {
+    matches!(c, '(' | ')' | '[' | ']' | '{' | '}')
+}
+
+fn find_matching_bracket(lines: &[String], start: Position, ch: char) -> Option<Position> {
+    const MAX_SCAN_LINES: usize = 2000;
+    let (partner, forward) = match ch {
+        '(' => (')', true),
+        '[' => (']', true),
+        '{' => ('}', true),
+        ')' => ('(', false),
+        ']' => ('[', false),
+        '}' => ('{', false),
+        _ => return None,
+    };
+    let mut depth = 0usize;
+    if forward {
+        let max_line = (start.line + MAX_SCAN_LINES).min(lines.len());
+        for (line_idx, line) in lines.iter().enumerate().take(max_line).skip(start.line) {
+            let from = if line_idx == start.line {
+                start.col + ch.len_utf8()
+            } else {
+                0
+            };
+            for (rel, c) in line[from.min(line.len())..].char_indices() {
+                if c == ch {
+                    depth += 1;
+                } else if c == partner {
+                    if depth == 0 {
+                        return Some(Position::new(line_idx, from + rel));
+                    }
+                    depth -= 1;
+                }
+            }
+        }
+    } else {
+        let min_line = start.line.saturating_sub(MAX_SCAN_LINES);
+        for line_idx in (min_line..=start.line).rev() {
+            let line = &lines[line_idx];
+            let limit = if line_idx == start.line {
+                start.col.min(line.len())
+            } else {
+                line.len()
+            };
+            for (byte_idx, c) in line[..limit].char_indices().rev() {
+                if c == ch {
+                    depth += 1;
+                } else if c == partner {
+                    if depth == 0 {
+                        return Some(Position::new(line_idx, byte_idx));
+                    }
+                    depth -= 1;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn word_range_at(lines: &[String], pos: Position) -> Option<(Position, Position)> {
+    let line = lines.get(pos.line)?;
+    let bytes = line.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut idx = pos.col.min(line.len());
+    let at_word = idx < line.len() && line[idx..].chars().next().is_some_and(is_word_char);
+    if !at_word {
+        if idx > 0 {
+            let prev = prev_grapheme(line, idx);
+            if line[prev..idx].chars().next().is_some_and(is_word_char) {
+                idx = prev;
+            } else {
+                return None;
+            }
+        } else {
+            return None;
+        }
+    }
+    let mut start = idx;
+    while start > 0 {
+        let prev = prev_grapheme(line, start);
+        if line[prev..start].chars().next().is_some_and(is_word_char) {
+            start = prev;
+        } else {
+            break;
+        }
+    }
+    let mut end = idx;
+    while end < line.len() {
+        let next = next_grapheme(line, end);
+        if line[end..next].chars().next().is_some_and(is_word_char) {
+            end = next;
+        } else {
+            break;
+        }
+    }
+    (start < end).then_some((Position::new(pos.line, start), Position::new(pos.line, end)))
 }
 
 fn snap_grapheme_floor(line: &str, col: usize) -> usize {

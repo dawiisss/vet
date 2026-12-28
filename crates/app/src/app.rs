@@ -40,7 +40,7 @@ use iced::{
     window,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
@@ -64,11 +64,12 @@ use vet_platform::{
     detect_install_mode, list_listening_ports, stop_listening_port,
 };
 use vet_remote::{
-    ConflictPolicy, DetectedSshTarget, HostKeyStore, KeyringBackend, RemoteDirEntry,
-    RemoteFileContent, RemoteFilePreview, SecretKind, SecretString, SftpManager, SshAuthType,
-    SshHost, SshHostStore, TemporarySecretStore, TransferReceipt, TrustDecision,
-    build_alias_ssh_args, build_interactive_ssh_args, default_keyring, detect_ssh_targets_for_pids,
-    discover_ssh_config_aliases, join_remote_path, parent_remote_path, probe_host_keys,
+    ActiveTunnelInfo, ConflictPolicy, DetectedSshTarget, HostKeyStore, KeyringBackend,
+    RemoteDirEntry, RemoteFileContent, RemoteFilePreview, SecretKind, SecretString, SftpManager,
+    SshAuthType, SshHost, SshHostStore, SshTunnel, TemporarySecretStore, TransferReceipt,
+    TrustDecision, TunnelManager, build_alias_ssh_args, build_interactive_ssh_args,
+    default_keyring, detect_ssh_targets_for_pids, discover_ssh_config_aliases, join_remote_path,
+    parent_remote_path, probe_host_keys,
 };
 use vet_storage::{
     ClipboardStore, CursorPreference, EditorOpenMode, HistorySession, HistoryStore,
@@ -82,9 +83,10 @@ use vet_terminal::{
 };
 use vet_workspace::{
     SearchOptions, SearchOutcome, discover_scripts, git_branches, git_checkout, git_commit,
-    git_diff, git_discard_tracked, git_log, git_pull, git_push, git_stage, git_stage_all,
-    git_status, git_unstage, git_unstage_all, is_sensitive_path, list_directory, preview_file,
-    search_workspace,
+    git_create_branch, git_delete_branch, git_diff, git_discard_hunk, git_discard_tracked, git_log,
+    git_pull, git_push, git_stage, git_stage_all, git_stage_hunk, git_stash_apply, git_stash_drop,
+    git_stash_list, git_stash_pop, git_stash_push, git_status, git_unstage, git_unstage_all,
+    git_unstage_hunk, is_sensitive_path, list_directory, preview_file, search_workspace,
 };
 
 /// Bounded byte queue retained per hibernated terminal before draining into the bounded screen.
@@ -241,6 +243,12 @@ pub enum Message {
     ActivateLink(WindowId, LinkTarget),
     WindowModifiers(window::Id, Modifiers),
     ToggleCursorBlink,
+    ToggleOsc52Copy,
+    ToggleTerminalNotifications,
+    ToggleEditorWordWrap,
+    ToggleBroadcastInput(WindowId),
+    CopyLastCommandOutput(WindowId),
+    GoToLinePrompt(WindowId),
     BlinkTick,
     SetTabBarPosition(TabBarPosition),
     SetPreviewOpenMode(PreviewOpenMode),
@@ -338,6 +346,16 @@ pub enum Message {
     },
     GitCloseDiff(WindowId),
     GitCheckoutBranch(WindowId, String),
+    GitCreateBranchPrompt(WindowId),
+    GitDeleteBranch(WindowId, String),
+    GitStashPushPrompt(WindowId),
+    GitStashPushUntracked(WindowId),
+    GitStashPop(WindowId, usize),
+    GitStashApply(WindowId, usize),
+    GitStashDrop(WindowId, usize),
+    GitStageHunk(WindowId, usize),
+    GitUnstageHunk(WindowId, usize),
+    GitDiscardHunk(WindowId, usize),
     GitPull(WindowId),
     GitPush(WindowId),
     // Project scripts discovery, editor find/replace, and safe OSC 999 edit requests
@@ -351,6 +369,10 @@ pub enum Message {
     RemoteAddHostPrompt(WindowId),
     RemoteEditHostPrompt(WindowId, String),
     RemoteDeleteHost(WindowId, String),
+    RemoteAddTunnelPrompt(WindowId, String),
+    RemoteStartTunnel(WindowId, String, String),
+    RemoteStopTunnel(WindowId, String),
+    RemoteDeleteTunnel(WindowId, String, String),
     RemotePromptSecret(WindowId, String),
     RemoteConnectSsh(WindowId, String),
     RemoteConnectSftp(WindowId, String),
@@ -470,6 +492,7 @@ pub struct TerminalPane {
     last_cwd: Option<PathBuf>,
     pub started: bool,
     pub notice: Option<String>,
+    pub unread_alert: Option<String>,
     pub activity: ActivityState,
     pub history_id: Option<String>,
     hibernated_queue: VecDeque<Vec<u8>>,
@@ -486,6 +509,7 @@ impl TerminalPane {
             session: None,
             started: false,
             notice: None,
+            unread_alert: None,
             activity: ActivityState::Foreground,
             history_id: None,
             last_cwd: None,
@@ -503,6 +527,7 @@ impl TerminalPane {
             session: Some(session),
             started: true,
             notice: None,
+            unread_alert: None,
             activity: ActivityState::Foreground,
             history_id: None,
             last_cwd: None,
@@ -716,6 +741,24 @@ enum BottomBar {
         input: String,
         error: Option<String>,
     },
+    GoToLine {
+        input: String,
+        error: Option<String>,
+    },
+    GitCreateBranch {
+        input: String,
+        error: Option<String>,
+    },
+    GitStashPush {
+        input: String,
+        error: Option<String>,
+    },
+    AddSshTunnel {
+        host_id: String,
+        host_name: String,
+        input: String,
+        error: Option<String>,
+    },
 }
 
 enum BarEdit<'a> {
@@ -736,7 +779,11 @@ impl BottomBar {
             | Self::GitCommit { error, .. }
             | Self::Replace { error, .. }
             | Self::AddSshHost { error, .. }
-            | Self::SftpUpload { error, .. } => *error = value,
+            | Self::SftpUpload { error, .. }
+            | Self::GoToLine { error, .. }
+            | Self::GitCreateBranch { error, .. }
+            | Self::GitStashPush { error, .. }
+            | Self::AddSshTunnel { error, .. } => *error = value,
         }
     }
 
@@ -745,8 +792,13 @@ impl BottomBar {
             Self::None => return,
             Self::SearchHistory { query } | Self::WorkspaceSearch { query } => (query, 256),
             Self::OpenFile { input, .. } | Self::AddSnippet { input, .. } => (input, 1024),
-            Self::SaveWorkspace { input, .. } => (input, 64),
-            Self::AddProfile { input, .. } | Self::SshSecretPrompt { input, .. } => (input, 256),
+            Self::SaveWorkspace { input, .. }
+            | Self::GoToLine { input, .. }
+            | Self::GitCreateBranch { input, .. } => (input, 64),
+            Self::AddProfile { input, .. }
+            | Self::SshSecretPrompt { input, .. }
+            | Self::GitStashPush { input, .. }
+            | Self::AddSshTunnel { input, .. } => (input, 256),
             Self::Find { query: input, .. }
             | Self::GitCommit { message: input, .. }
             | Self::Replace { input, .. }
@@ -933,6 +985,8 @@ pub struct App {
     clipboard_store: ClipboardStore,
     ssh_host_store: SshHostStore,
     host_key_store: HostKeyStore,
+    tunnel_manager: TunnelManager,
+    active_tunnels_cache: Vec<ActiveTunnelInfo>,
     sftp_manager: Arc<SftpManager>,
     temp_secrets: Arc<TemporarySecretStore>,
     keyring: Arc<dyn KeyringBackend>,
@@ -960,6 +1014,7 @@ pub struct App {
     max_active_override: Option<usize>,
     hibernation: HibernationPolicy,
     terminals: BTreeMap<SessionId, TerminalPane>,
+    broadcast_tabs: BTreeSet<TabId>,
     editors: BTreeMap<DocumentId, EditorPane>,
     iced_to_win: BTreeMap<window::Id, WindowId>,
     win_to_iced: BTreeMap<WindowId, window::Id>,
@@ -1033,6 +1088,8 @@ impl App {
             clipboard_store,
             ssh_host_store,
             host_key_store,
+            tunnel_manager: TunnelManager::new(),
+            active_tunnels_cache: Vec::new(),
             sftp_manager,
             temp_secrets,
             keyring,
@@ -1060,6 +1117,7 @@ impl App {
             max_active_override,
             hibernation: HibernationPolicy::new(max_active),
             terminals: BTreeMap::new(),
+            broadcast_tabs: BTreeSet::new(),
             editors: BTreeMap::new(),
             iced_to_win: BTreeMap::new(),
             win_to_iced: BTreeMap::new(),
@@ -1351,6 +1409,7 @@ impl App {
                 let root = status.repo_root.clone();
                 ui.git.commits = git_log(&root, 40).unwrap_or_default();
                 ui.git.branches = git_branches(&root).unwrap_or_default();
+                ui.git.stashes = git_stash_list(&root).unwrap_or_default();
                 ui.git.status = Some(status);
                 ui.git.error = None;
             }
@@ -1358,6 +1417,7 @@ impl App {
                 ui.git.status = None;
                 ui.git.commits.clear();
                 ui.git.branches.clear();
+                ui.git.stashes.clear();
                 ui.git.error = Some(err.to_string());
             }
         }
@@ -1372,6 +1432,7 @@ impl App {
     }
 
     fn refresh_connections_panel(&mut self, win: WindowId) {
+        self.active_tunnels_cache = self.tunnel_manager.active_tunnels();
         let aliases = discover_ssh_config_aliases();
         let pids: Vec<u32> = self
             .terminals
@@ -1477,6 +1538,7 @@ impl App {
             },
             private_key_path: alias.identity_file.clone(),
             has_keyring_secret: false,
+            tunnels: Vec::new(),
         })
     }
 
@@ -1986,6 +2048,9 @@ impl App {
         self.palette = s.active_palette();
         self.keymap = KeyMap::with_overrides(&s.keybindings);
         self.font_size = s.font_size;
+        for term in self.terminals.values_mut() {
+            term.screen.set_osc52_copy(s.osc52_copy);
+        }
         self.clipboard_store
             .set_max_items(s.clipboard_retention_max);
         if self.max_active_override.is_none() {
@@ -2039,9 +2104,55 @@ impl App {
         if let Some(ui) = self.windows_ui.get_mut(&win) {
             ui.sidebar_focused = false;
         }
+        if let Some(PaneKind::Terminal(sid)) = self.focused_pane(win).map(|p| p.kind)
+            && let Some(term) = self.terminals.get_mut(&sid)
+        {
+            term.unread_alert = None;
+        }
         self.reconcile_hibernation();
         self.sync_workspace_to_active_terminal(win);
         self.autosave_window(win);
+    }
+
+    fn is_tab_broadcasting(&self, win: WindowId) -> bool {
+        self.workspace
+            .window(win)
+            .and_then(|w| w.active_tab)
+            .is_some_and(|tid| self.broadcast_tabs.contains(&tid))
+    }
+
+    fn tab_has_unread_alert(&self, tab: &TabState) -> bool {
+        tab.root.panes().into_iter().any(|p| {
+            matches!(p.kind, PaneKind::Terminal(sid) if self.terminals.get(&sid).is_some_and(|t| t.unread_alert.is_some()))
+        })
+    }
+
+    fn send_terminal_input(&mut self, win: WindowId, sid: SessionId, bytes: Vec<u8>) {
+        if self.is_tab_broadcasting(win)
+            && let Some(tab) = self.workspace.window(win).and_then(|w| w.active_tab())
+        {
+            let targets: Vec<SessionId> = tab
+                .root
+                .panes()
+                .into_iter()
+                .filter_map(|p| match p.kind {
+                    PaneKind::Terminal(id) => Some(id),
+                    PaneKind::Editor(_) => None,
+                })
+                .collect();
+            for target_sid in targets {
+                self.hibernation.touch(target_sid);
+                if let Some(term) = self.terminals.get_mut(&target_sid)
+                    && term.session.is_some()
+                {
+                    term.type_bytes(bytes.clone());
+                }
+            }
+            return;
+        }
+        if let Some(term) = self.terminals.get_mut(&sid) {
+            term.type_bytes(bytes);
+        }
     }
 
     fn reattach_target_window(&self, src_win: WindowId) -> Option<WindowId> {
@@ -3023,14 +3134,16 @@ impl App {
                     return;
                 }
                 self.hibernation.touch(sid);
-                if let Some(term) = self.terminals.get_mut(&sid) {
-                    if is_paste {
-                        let bracketed = term.screen.term.mode().contains(TermMode::BRACKETED_PASTE);
-                        term.type_bytes(input::paste(content, bracketed));
-                    } else {
-                        term.type_bytes(content.as_bytes().to_vec());
-                    }
-                }
+                let bytes = if is_paste {
+                    let bracketed = self
+                        .terminals
+                        .get(&sid)
+                        .is_some_and(|t| t.screen.term.mode().contains(TermMode::BRACKETED_PASTE));
+                    input::paste(content, bracketed)
+                } else {
+                    content.as_bytes().to_vec()
+                };
+                self.send_terminal_input(win, sid, bytes);
             }
             PaneKind::Editor(did) => {
                 if !self.workspace.is_document_owner(win, did) {
@@ -3233,6 +3346,64 @@ impl App {
                 if next_blink && !self.blink_scheduled {
                     self.blink_scheduled = true;
                     return schedule_blink_tick();
+                }
+            }
+            Message::ToggleOsc52Copy => {
+                let next = !self.settings_store.current().osc52_copy;
+                self.persist_settings_mutation(|s| s.osc52_copy = next);
+            }
+            Message::ToggleTerminalNotifications => {
+                let next = !self.settings_store.current().terminal_notifications;
+                self.persist_settings_mutation(|s| s.terminal_notifications = next);
+            }
+            Message::ToggleEditorWordWrap => {
+                let next = !self.settings_store.current().editor_word_wrap;
+                self.persist_settings_mutation(|s| s.editor_word_wrap = next);
+            }
+            Message::ToggleBroadcastInput(win) => {
+                if let Some(tid) = self.workspace.window(win).and_then(|w| w.active_tab) {
+                    let active = if self.broadcast_tabs.contains(&tid) {
+                        self.broadcast_tabs.remove(&tid);
+                        false
+                    } else {
+                        self.broadcast_tabs.insert(tid);
+                        true
+                    };
+                    if let Some(ui) = self.windows_ui.get_mut(&win) {
+                        ui.notice = Some(if active {
+                            "Broadcast input ON (typing sends to all terminal splits in this tab)"
+                                .to_owned()
+                        } else {
+                            "Broadcast input OFF".to_owned()
+                        });
+                    }
+                }
+            }
+            Message::CopyLastCommandOutput(win) => {
+                if let Some(PaneKind::Terminal(sid)) = self.focused_pane(win).map(|p| p.kind)
+                    && let Some(term) = self.terminals.get(&sid)
+                {
+                    if let Some(output) = term.screen.last_command_output() {
+                        let _ = self.clipboard_store.capture(&output);
+                        if let Some(ui) = self.windows_ui.get_mut(&win) {
+                            ui.notice = Some(format!(
+                                "Copied last command output ({} bytes)",
+                                output.len()
+                            ));
+                        }
+                        return clipboard::write(output);
+                    } else if let Some(ui) = self.windows_ui.get_mut(&win) {
+                        ui.notice =
+                            Some("No OSC 133 command output recorded in this pane".to_owned());
+                    }
+                }
+            }
+            Message::GoToLinePrompt(win) => {
+                if let Some(ui) = self.windows_ui.get_mut(&win) {
+                    ui.bar = BottomBar::GoToLine {
+                        input: String::new(),
+                        error: None,
+                    };
                 }
             }
             Message::BlinkTick => {
@@ -4301,6 +4472,199 @@ impl App {
                     }
                 }
             }
+            Message::GitCreateBranchPrompt(win) => {
+                if let Some(ui) = self.windows_ui.get_mut(&win) {
+                    ui.bar = BottomBar::GitCreateBranch {
+                        input: String::new(),
+                        error: None,
+                    };
+                }
+            }
+            Message::GitDeleteBranch(win, branch) => {
+                if let Some(root) = self
+                    .windows_ui
+                    .get(&win)
+                    .and_then(|u| u.git.status.as_ref().map(|s| s.repo_root.clone()))
+                {
+                    match git_delete_branch(&root, &branch, false) {
+                        Ok(()) => {
+                            self.refresh_git_panel(win);
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.notice = Some(format!("Deleted branch '{branch}'"));
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.git.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Message::GitStashPushPrompt(win) => {
+                if let Some(ui) = self.windows_ui.get_mut(&win) {
+                    ui.bar = BottomBar::GitStashPush {
+                        input: String::new(),
+                        error: None,
+                    };
+                }
+            }
+            Message::GitStashPushUntracked(win) => {
+                if let Some(root) = self
+                    .windows_ui
+                    .get(&win)
+                    .and_then(|u| u.git.status.as_ref().map(|s| s.repo_root.clone()))
+                {
+                    match git_stash_push(&root, None, true) {
+                        Ok(msg) => {
+                            self.refresh_git_panel(win);
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.notice = Some(format!("Git stash · {msg}"));
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.git.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Message::GitStashPop(win, idx) => {
+                if let Some(root) = self
+                    .windows_ui
+                    .get(&win)
+                    .and_then(|u| u.git.status.as_ref().map(|s| s.repo_root.clone()))
+                {
+                    match git_stash_pop(&root, idx) {
+                        Ok(msg) => {
+                            self.refresh_git_panel(win);
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.notice = Some(msg);
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.git.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Message::GitStashApply(win, idx) => {
+                if let Some(root) = self
+                    .windows_ui
+                    .get(&win)
+                    .and_then(|u| u.git.status.as_ref().map(|s| s.repo_root.clone()))
+                {
+                    match git_stash_apply(&root, idx) {
+                        Ok(msg) => {
+                            self.refresh_git_panel(win);
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.notice = Some(msg);
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.git.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Message::GitStashDrop(win, idx) => {
+                if let Some(root) = self
+                    .windows_ui
+                    .get(&win)
+                    .and_then(|u| u.git.status.as_ref().map(|s| s.repo_root.clone()))
+                {
+                    match git_stash_drop(&root, idx) {
+                        Ok(msg) => {
+                            self.refresh_git_panel(win);
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.notice = Some(msg);
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.git.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Message::GitStageHunk(win, hunk_idx) => {
+                let info = self.windows_ui.get(&win).and_then(|u| {
+                    let root = u.git.status.as_ref()?.repo_root.clone();
+                    let diff = u.git.diff.as_ref()?;
+                    let hunk = diff.hunks.iter().find(|h| h.index == hunk_idx)?;
+                    Some((root, diff.path.clone(), diff.staged, hunk.patch.clone()))
+                });
+                if let Some((root, path, staged, patch)) = info {
+                    match git_stage_hunk(&root, &patch) {
+                        Ok(()) => {
+                            self.refresh_git_panel(win);
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.git.diff = git_diff(&root, &path, staged, false).ok();
+                                ui.notice = Some("Staged hunk".to_owned());
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.git.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Message::GitUnstageHunk(win, hunk_idx) => {
+                let info = self.windows_ui.get(&win).and_then(|u| {
+                    let root = u.git.status.as_ref()?.repo_root.clone();
+                    let diff = u.git.diff.as_ref()?;
+                    let hunk = diff.hunks.iter().find(|h| h.index == hunk_idx)?;
+                    Some((root, diff.path.clone(), diff.staged, hunk.patch.clone()))
+                });
+                if let Some((root, path, staged, patch)) = info {
+                    match git_unstage_hunk(&root, &patch) {
+                        Ok(()) => {
+                            self.refresh_git_panel(win);
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.git.diff = git_diff(&root, &path, staged, false).ok();
+                                ui.notice = Some("Unstaged hunk".to_owned());
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.git.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Message::GitDiscardHunk(win, hunk_idx) => {
+                let info = self.windows_ui.get(&win).and_then(|u| {
+                    let root = u.git.status.as_ref()?.repo_root.clone();
+                    let diff = u.git.diff.as_ref()?;
+                    let hunk = diff.hunks.iter().find(|h| h.index == hunk_idx)?;
+                    Some((root, diff.path.clone(), diff.staged, hunk.patch.clone()))
+                });
+                if let Some((root, path, staged, patch)) = info {
+                    match git_discard_hunk(&root, &patch) {
+                        Ok(()) => {
+                            self.refresh_git_panel(win);
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.git.diff = git_diff(&root, &path, staged, false).ok();
+                                ui.notice = Some("Discarded hunk".to_owned());
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.git.error = Some(err.to_string());
+                            }
+                        }
+                    }
+                }
+            }
             Message::ScriptsRefresh(win) => {
                 self.refresh_scripts_panel(win);
             }
@@ -4512,6 +4876,11 @@ impl App {
                     ui.sidebar_focused = false;
                 }
                 self.workspace.focus_pane(win, pane);
+                if let Some(PaneKind::Terminal(sid)) = self.focused_pane(win).map(|p| p.kind)
+                    && let Some(term) = self.terminals.get_mut(&sid)
+                {
+                    term.unread_alert = None;
+                }
                 self.reconcile_hibernation();
                 self.sync_workspace_to_active_terminal(win);
             }
@@ -4800,10 +5169,12 @@ impl App {
                 if !self.workspace.is_session_owner(win, sid) {
                     return Task::none();
                 }
+                let osc52_copy = self.settings_store.current().osc52_copy;
                 let Some(term) = self.terminals.get_mut(&sid) else {
                     return Task::none();
                 };
                 if !term.started {
+                    term.screen.set_osc52_copy(osc52_copy);
                     let task = term.start(sid, size);
                     self.begin_terminal_history(sid);
                     return task;
@@ -4821,11 +5192,13 @@ impl App {
                 if !self.workspace.is_session_owner(win, sid) {
                     return Task::none();
                 }
+                let osc52_copy = self.settings_store.current().osc52_copy;
                 if let Some(term) = self.terminals.get_mut(&sid)
                     && term.session.is_none()
                 {
                     let size = term.screen.size;
                     term.history_id = None;
+                    term.screen.set_osc52_copy(osc52_copy);
                     let task = term.start(sid, size);
                     self.begin_terminal_history(sid);
                     return task;
@@ -4842,6 +5215,10 @@ impl App {
                 let mut should_exit = false;
                 let mut logged_chunks: Vec<String> = Vec::new();
                 let mut osc_edits: Vec<OscEditRequest> = Vec::new();
+                let mut osc52_clips: Vec<String> = Vec::new();
+                let mut bell_rang = false;
+                let mut term_notes = Vec::new();
+                let mut completed_cmds = Vec::new();
                 let mut reported_cwd: Option<PathBuf> = None;
                 let mut session_exited = false;
                 let prev_cwd = term
@@ -4849,6 +5226,7 @@ impl App {
                     .clone()
                     .unwrap_or_else(|| term.launch.cwd.clone());
                 let log_enabled = self.settings_store.current().history_logging_enabled;
+                let notifications_enabled = self.settings_store.current().terminal_notifications;
                 let items = session.consume(batch);
                 let hibernated = term.activity == ActivityState::Hibernated;
                 for item in items {
@@ -4865,6 +5243,12 @@ impl App {
                                     term.send(reply);
                                 }
                                 osc_edits.extend(term.screen.take_edit_requests());
+                                osc52_clips.extend(term.screen.take_clipboard_writes());
+                                if term.screen.take_bell() {
+                                    bell_rang = true;
+                                }
+                                term_notes.extend(term.screen.take_notifications());
+                                completed_cmds.extend(term.screen.take_completed_commands());
                                 if let Some(cwd) = term.screen.take_reported_cwd() {
                                     reported_cwd = Some(cwd);
                                 }
@@ -4904,7 +5288,51 @@ impl App {
                     term.last_cwd = Some(cwd);
                 }
                 let next_task = term.receive(sid);
+                let mut extra_tasks: Vec<Task<Message>> = vec![next_task];
+                if let Some(last_clip) = osc52_clips.pop() {
+                    let _ = self.clipboard_store.capture(&last_clip);
+                    extra_tasks.push(clipboard::write(last_clip));
+                }
                 if let Some(win) = owner {
+                    let is_focused_pane = self.focused_pane(win).map(|p| p.kind)
+                        == Some(PaneKind::Terminal(sid))
+                        && self.windows_ui.get(&win).is_some_and(|u| u.focused_os);
+                    if notifications_enabled {
+                        let mut alert_msg: Option<(String, String)> = None;
+                        if let Some(note) = term_notes.pop() {
+                            let title = note.title.unwrap_or_else(|| "Vet Terminal".to_owned());
+                            alert_msg = Some((title, note.body));
+                        } else if let Some(cmd) = completed_cmds
+                            .into_iter()
+                            .rev()
+                            .find(|c| c.duration_ms >= 10_000)
+                        {
+                            let status = match cmd.exit_code {
+                                Some(0) => "succeeded".to_owned(),
+                                Some(code) => format!("failed (exit {code})"),
+                                None => "finished".to_owned(),
+                            };
+                            let secs = cmd.duration_ms / 1000;
+                            alert_msg = Some((
+                                "Command finished".to_owned(),
+                                format!("Background command {status} in {secs}s"),
+                            ));
+                        } else if bell_rang && !is_focused_pane {
+                            alert_msg =
+                                Some(("Terminal bell".to_owned(), "Bell triggered".to_owned()));
+                        }
+                        if let Some((title, body)) = alert_msg {
+                            if !is_focused_pane {
+                                if let Some(term) = self.terminals.get_mut(&sid) {
+                                    term.unread_alert = Some(body.clone());
+                                }
+                                send_os_notification(&title, &body);
+                            }
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.notice = Some(format!("{title} · {body}"));
+                            }
+                        }
+                    }
                     if let Some(new_cwd) = cwd_changed
                         && self.active_tab_terminal_id(win) == Some(sid)
                     {
@@ -4935,7 +5363,7 @@ impl App {
                 if should_exit && let Some(win) = owner {
                     return self.update(Message::RequestCloseWindow(win));
                 }
-                return next_task;
+                return Task::batch(extra_tasks);
             }
             Message::TerminalMouse {
                 window: win,
@@ -5464,6 +5892,8 @@ impl App {
             }
             Message::RemoteDeleteHost(win, host_id) => {
                 self.sftp_manager.disconnect(&host_id);
+                self.tunnel_manager.stop_host_tunnels(&host_id);
+                self.active_tunnels_cache = self.tunnel_manager.active_tunnels();
                 self.temp_secrets.clear_host(&host_id);
                 let _ = self.keyring.delete(&host_id, SecretKind::Password);
                 let _ = self.keyring.delete(&host_id, SecretKind::Passphrase);
@@ -5491,6 +5921,76 @@ impl App {
                     Err(err) => {
                         if let Some(ui) = self.windows_ui.get_mut(&win) {
                             ui.connections.error = Some(err);
+                        }
+                    }
+                }
+            }
+            Message::RemoteAddTunnelPrompt(win, host_id) => {
+                if let Some(host) = self.ssh_host_store.get(&host_id).cloned()
+                    && let Some(ui) = self.windows_ui.get_mut(&win)
+                {
+                    ui.bar = BottomBar::AddSshTunnel {
+                        host_id: host.id,
+                        host_name: host.name,
+                        input: String::new(),
+                        error: None,
+                    };
+                }
+            }
+            Message::RemoteStartTunnel(win, host_id, tunnel_id) => {
+                if let Some(host) = self.ssh_host_store.get(&host_id).cloned()
+                    && let Some(tunnel) = host.tunnels.iter().find(|t| t.id == tunnel_id).cloned()
+                {
+                    let home = std::env::home_dir();
+                    match self.tunnel_manager.start_tunnel(
+                        &host,
+                        &tunnel,
+                        self.host_key_store.path(),
+                        home.as_deref(),
+                    ) {
+                        Ok(pid) => {
+                            self.active_tunnels_cache = self.tunnel_manager.active_tunnels();
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.connections.notice = Some(format!(
+                                    "Started tunnel {} (PID {pid})",
+                                    tunnel.display_summary()
+                                ));
+                                ui.connections.error = None;
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.connections.error = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+            Message::RemoteStopTunnel(win, tunnel_id) => {
+                if self.tunnel_manager.stop_tunnel(&tunnel_id) {
+                    self.active_tunnels_cache = self.tunnel_manager.active_tunnels();
+                    if let Some(ui) = self.windows_ui.get_mut(&win) {
+                        ui.connections.notice = Some("Stopped SSH tunnel".to_owned());
+                        ui.ports.notice = Some("Stopped SSH tunnel".to_owned());
+                    }
+                }
+            }
+            Message::RemoteDeleteTunnel(win, host_id, tunnel_id) => {
+                self.tunnel_manager.stop_tunnel(&tunnel_id);
+                self.active_tunnels_cache = self.tunnel_manager.active_tunnels();
+                if let Some(mut host) = self.ssh_host_store.get(&host_id).cloned() {
+                    host.tunnels.retain(|t| t.id != tunnel_id);
+                    match self.ssh_host_store.upsert(host) {
+                        Ok(_) => {
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.connections.notice = Some("Removed SSH tunnel".to_owned());
+                                ui.connections.error = None;
+                            }
+                        }
+                        Err(err) => {
+                            if let Some(ui) = self.windows_ui.get_mut(&win) {
+                                ui.connections.error = Some(err);
+                            }
                         }
                     }
                 }
@@ -5586,6 +6086,7 @@ impl App {
                     },
                     private_key_path: det.identity_file,
                     has_keyring_secret: false,
+                    tunnels: Vec::new(),
                 };
                 return self.begin_remote_connect(
                     win,
@@ -6889,6 +7390,47 @@ impl App {
                 Task::none()
             }
             Command::ReplaceInEditor => self.update(Message::ReplacePrompt(win)),
+            Command::ToggleBroadcastInput => self.update(Message::ToggleBroadcastInput(win)),
+            Command::JumpPrevPrompt => {
+                if let Some(PaneKind::Terminal(sid)) = self.focused_pane(win).map(|p| p.kind)
+                    && let Some(term) = self.terminals.get_mut(&sid)
+                    && term.screen.jump_prompt(true).is_none()
+                    && let Some(ui) = self.windows_ui.get_mut(&win)
+                {
+                    ui.notice = Some("No earlier OSC 133 prompt".to_owned());
+                }
+                Task::none()
+            }
+            Command::JumpNextPrompt => {
+                if let Some(PaneKind::Terminal(sid)) = self.focused_pane(win).map(|p| p.kind)
+                    && let Some(term) = self.terminals.get_mut(&sid)
+                    && term.screen.jump_prompt(false).is_none()
+                    && let Some(ui) = self.windows_ui.get_mut(&win)
+                {
+                    ui.notice = Some("No later OSC 133 prompt".to_owned());
+                }
+                Task::none()
+            }
+            Command::CopyLastCommandOutput => self.update(Message::CopyLastCommandOutput(win)),
+            Command::GoToLine => self.update(Message::GoToLinePrompt(win)),
+            Command::ToggleWordWrap => self.update(Message::ToggleEditorWordWrap),
+            Command::AddNextOccurrence => {
+                let target_doc = self
+                    .windows_ui
+                    .get(&win)
+                    .and_then(|u| u.modal_editor)
+                    .or_else(|| match self.focused_pane(win).map(|p| p.kind) {
+                        Some(PaneKind::Editor(did)) => Some(did),
+                        _ => None,
+                    });
+                if let Some(did) = target_doc
+                    && let Some(ed) = self.editors.get_mut(&did)
+                    && ed.doc.add_next_occurrence()
+                {
+                    ed.doc.ensure_cursor_visible(ed.visible_lines);
+                }
+                Task::none()
+            }
             Command::AddSshHostPrompt => {
                 if !self.settings_store.current().sidebar_open {
                     self.persist_settings_mutation(|s| s.sidebar_open = true);
@@ -7058,6 +7600,93 @@ impl App {
                             ui.connections.error = None;
                         }
                         notice
+                    });
+                self.finish_bar_action(win, result)
+            }
+            BottomBar::GoToLine { input, .. } => {
+                let trimmed = input.trim();
+                let parsed = if let Some((l, c)) = trimmed.split_once(':') {
+                    match (l.trim().parse::<usize>(), c.trim().parse::<usize>()) {
+                        (Ok(line), Ok(col)) if line >= 1 && col >= 1 => Ok((line, Some(col))),
+                        _ => Err("Use format: line or line:col (1-based)".to_owned()),
+                    }
+                } else {
+                    match trimmed.parse::<usize>() {
+                        Ok(line) if line >= 1 => Ok((line, None)),
+                        _ => Err("Enter a line number (e.g. 42 or 42:10)".to_owned()),
+                    }
+                };
+                match parsed {
+                    Ok((line, col)) => {
+                        let target_doc = self
+                            .windows_ui
+                            .get(&win)
+                            .and_then(|u| u.modal_editor)
+                            .or_else(|| match self.focused_pane(win).map(|p| p.kind) {
+                                Some(PaneKind::Editor(did)) => Some(did),
+                                _ => None,
+                            });
+                        if let Some(did) = target_doc
+                            && let Some(ed) = self.editors.get_mut(&did)
+                        {
+                            ed.doc.goto_line_col(line, col);
+                            ed.doc.ensure_cursor_visible(ed.visible_lines);
+                            return self.update(Message::CloseBar(win));
+                        }
+                        self.set_bar_error(win, "Focus an editor pane first".to_owned());
+                    }
+                    Err(msg) => self.set_bar_error(win, msg),
+                }
+                Task::none()
+            }
+            BottomBar::GitCreateBranch { input, .. } => {
+                let result = self
+                    .windows_ui
+                    .get(&win)
+                    .and_then(|u| u.git.status.as_ref().map(|s| s.repo_root.clone()))
+                    .ok_or_else(|| "Not in a Git repository".to_owned())
+                    .and_then(|root| {
+                        git_create_branch(&root, &input, true).map_err(|e| e.to_string())
+                    })
+                    .map(|()| {
+                        self.refresh_git_panel(win);
+                        format!("Created & switched to branch '{}'", input.trim())
+                    });
+                self.finish_bar_action(win, result)
+            }
+            BottomBar::GitStashPush { input, .. } => {
+                let result = self
+                    .windows_ui
+                    .get(&win)
+                    .and_then(|u| u.git.status.as_ref().map(|s| s.repo_root.clone()))
+                    .ok_or_else(|| "Not in a Git repository".to_owned())
+                    .and_then(|root| {
+                        let msg = (!input.trim().is_empty()).then_some(input.trim());
+                        git_stash_push(&root, msg, false).map_err(|e| e.to_string())
+                    })
+                    .map(|summary| {
+                        self.refresh_git_panel(win);
+                        format!("Git stash · {summary}")
+                    });
+                self.finish_bar_action(win, result)
+            }
+            BottomBar::AddSshTunnel { host_id, input, .. } => {
+                let result = self
+                    .ssh_host_store
+                    .get(&host_id)
+                    .cloned()
+                    .ok_or_else(|| "SSH host not found".to_owned())
+                    .and_then(|mut host| {
+                        let tid = format!("tun-{}-{}", host.id, now_epoch_ms());
+                        let tunnel = SshTunnel::parse_spec(tid, &input)?;
+                        let label = tunnel.display_summary();
+                        host.tunnels.push(tunnel);
+                        self.ssh_host_store.upsert(host)?;
+                        if let Some(ui) = self.windows_ui.get_mut(&win) {
+                            ui.connections.notice = Some(format!("Added tunnel {label}"));
+                            ui.connections.error = None;
+                        }
+                        Ok(format!("Added tunnel {label}"))
                     });
                 self.finish_bar_action(win, result)
             }
@@ -7459,6 +8088,10 @@ impl App {
             return Task::none();
         };
         match key {
+            Key::Named(Named::Escape) if ed.doc.has_extra_cursors() => {
+                ed.doc.clear_extra_cursors();
+                return Task::none();
+            }
             Key::Named(Named::ArrowLeft) if ctrl => ed.doc.move_word_left(shift),
             Key::Named(Named::ArrowRight) if ctrl => ed.doc.move_word_right(shift),
             Key::Named(Named::ArrowLeft) => ed.doc.move_left(shift),
@@ -7557,11 +8190,11 @@ impl App {
                 }
             }
             _ => {
-                if let Some(term) = self.terminals.get_mut(&sid)
-                    && let Some(data) =
-                        input::encode(key, modified_key, modifiers, text, *term.screen.term.mode())
-                {
-                    term.type_bytes(data);
+                let encoded = self.terminals.get(&sid).and_then(|term| {
+                    input::encode(key, modified_key, modifiers, text, *term.screen.term.mode())
+                });
+                if let Some(data) = encoded {
+                    self.send_terminal_input(win, sid, data);
                 }
             }
         }
@@ -7751,6 +8384,7 @@ impl App {
                     system: &self.system_state,
                     ssh_hosts: self.ssh_host_store.hosts(),
                     ssh_hosts_error: self.ssh_host_store.last_error(),
+                    active_tunnels: &self.active_tunnels_cache,
                     connections: &u.connections,
                     named_workspaces: self.session_store.named_workspaces(),
                     profiles: self.profile_store.profiles(),
@@ -7996,6 +8630,7 @@ impl App {
             doc_id: did,
             editor: ed,
             focused: os_focused,
+            word_wrap: self.settings_store.current().editor_word_wrap,
             font_size: self.font_size,
             palette: *p,
         });
@@ -8091,10 +8726,15 @@ impl App {
             let tab = &state.tabs[idx];
             let active = state.active_tab == Some(tab.id);
             let dirty = self.tab_has_dirty_docs(tab);
+            let alerted = !active && self.tab_has_unread_alert(tab);
             let hibernated = !active && self.tab_is_hibernated(tab);
             let rename = renaming.filter(|r| r.tab_id == tab.id);
             let full_label = self.tab_label(tab, idx);
-            let chrome_width = if dirty || hibernated { 74.0 } else { 58.0 };
+            let chrome_width = if dirty || alerted || hibernated {
+                74.0
+            } else {
+                58.0
+            };
             let label_limit = ((max_width - chrome_width) / 8.0).clamp(4.0, 22.0) as usize;
             let label = truncate_tab_label(&full_label, label_limit);
             let display_chars = if vertical {
@@ -8172,6 +8812,8 @@ impl App {
                 let mut title_row = row![].spacing(6).align_y(iced::Center);
                 if dirty {
                     title_row = title_row.push(text("●").size(9).color(warn));
+                } else if alerted {
+                    title_row = title_row.push(text("◉").size(10).color(accent));
                 } else if hibernated {
                     title_row = title_row.push(text("☾").size(11).color(muted));
                 }
@@ -8611,6 +9253,7 @@ impl App {
                     .get(&win)
                     .map(|u| u.modifiers)
                     .unwrap_or(Modifiers::empty());
+                let broadcasting = self.is_tab_broadcasting(win);
                 let body: Element<'_, Message> = Element::new(Surface {
                     window: win,
                     pane: pane.id,
@@ -8622,6 +9265,7 @@ impl App {
                     opacity: settings.opacity,
                     cursor_style: settings.cursor_style,
                     cursor_visible: self.cursor_visible || !settings.cursor_blink,
+                    broadcasting,
                     modifiers,
                     cwd: Self::live_terminal_cwd(term),
                 });
@@ -8861,6 +9505,7 @@ impl App {
                     doc_id: did,
                     editor: ed,
                     focused: is_focused,
+                    word_wrap: settings.editor_word_wrap,
                     font_size: self.font_size,
                     palette: p,
                 });
@@ -9073,6 +9718,35 @@ impl App {
                 text("Local file path · ↵ upload"),
                 error.as_deref(),
             ),
+            Some(BottomBar::GoToLine { input, error }) => prompt(
+                title("Go to Line"),
+                prompt_tail(input, 24),
+                text("line or line:col · ↵ jump"),
+                error.as_deref(),
+            ),
+            Some(BottomBar::GitCreateBranch { input, error }) => prompt(
+                title("New Git Branch"),
+                prompt_tail(input, 36),
+                text("Branch name · ↵ create & checkout"),
+                error.as_deref(),
+            ),
+            Some(BottomBar::GitStashPush { input, error }) => prompt(
+                title("Git Stash"),
+                prompt_tail(input, 44),
+                text("Optional message · ↵ stash changes"),
+                error.as_deref(),
+            ),
+            Some(BottomBar::AddSshTunnel {
+                host_name,
+                input,
+                error,
+                ..
+            }) => prompt(
+                text(format!("Tunnel ({host_name})")).color(to_iced(p.accent)),
+                prompt_tail(input, 44),
+                text("L 5432:127.0.0.1:5432 · R 8080:127.0.0.1:3000 · D 1080"),
+                error.as_deref(),
+            ),
             _ => match state.focused_pane().map(|p| p.kind) {
                 Some(PaneKind::Editor(did)) => {
                     if let Some(ed) = self.editors.get(&did) {
@@ -9088,6 +9762,21 @@ impl App {
                             .completion_suffix()
                             .map(|s| format!("Tab → {s}"))
                             .unwrap_or_default();
+                        let cursor_seg = if ed.doc.has_extra_cursors() {
+                            format!(" · {} cursors", ed.doc.all_selections().len())
+                        } else {
+                            String::new()
+                        };
+                        let wrap_seg = if self.settings_store.current().editor_word_wrap {
+                            " · Wrap"
+                        } else {
+                            ""
+                        };
+                        let eol_label = ed.doc.line_ending().label();
+                        let status_meta = format!(
+                            "{}{cursor_seg}{wrap_seg} · {eol_label} · Ln {line}, Col {col}",
+                            ed.doc.language().label(),
+                        );
                         row![
                             text("●").size(11).color(if dirty {
                                 to_iced(p.ansi[3])
@@ -9109,13 +9798,7 @@ impl App {
                             })
                             .size(12)
                             .color(to_iced(p.muted())),
-                            text(format!(
-                                "{} · {} · Ln {line}, Col {col}",
-                                ed.doc.language().label(),
-                                ed.doc.line_ending().label()
-                            ))
-                            .size(11)
-                            .color(to_iced(p.muted())),
+                            text(status_meta).size(11).color(to_iced(p.muted())),
                             button(text("Detach All").size(11))
                                 .style(ghost_btn(p))
                                 .padding([2, 7])
@@ -9190,6 +9873,14 @@ impl App {
                             );
                         }
                         status_row = status_row.push(space::horizontal());
+                        if self.is_tab_broadcasting(win) {
+                            status_row = status_row.push(
+                                button(text("BROADCAST ON").size(10))
+                                    .style(danger_btn(p))
+                                    .padding([2, 7])
+                                    .on_press(Message::ToggleBroadcastInput(win)),
+                            );
+                        }
                         if hibernated > 0 {
                             status_row = status_row
                                 .push(pill_badge(format!("☾ {hibernated} paused"), p.muted()));
@@ -9339,9 +10030,29 @@ fn parse_ssh_host_prompt(raw: &str, existing: Option<&SshHost>) -> Result<SshHos
         auth_type,
         private_key_path,
         has_keyring_secret: existing.is_some_and(|e| e.has_keyring_secret),
+        tunnels: existing.map(|e| e.tunnels.clone()).unwrap_or_default(),
     };
     vet_remote::validate_ssh_host(&host_entry)?;
     Ok(host_entry)
+}
+
+fn send_os_notification(title: &str, body: &str) {
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .arg("--app-name=Vet")
+            .arg("--")
+            .arg(title)
+            .arg(body)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+    }
+    #[cfg(not(all(target_os = "linux", not(test))))]
+    {
+        let _ = (title, body);
+    }
 }
 
 fn install_native_e_helper(state_dir: &Path) -> Option<PathBuf> {
@@ -12527,5 +13238,80 @@ mod tests {
         let batch = iced::futures::executor::block_on(next_batch);
         let _ = app.update(Message::Received(sid, batch));
         assert_eq!(app.windows_ui[&win].browser.current, canon_sub);
+    }
+
+    #[test]
+    fn broadcast_osc52_editor_ergonomics_tunnels_and_git_workflows_end_to_end() {
+        let (mut app, _dir, file_path, win, _, _) = test_app_with_file();
+
+        // 1. Settings toggles persist cleanly and update live terminals.
+        assert!(app.settings_store.current().osc52_copy);
+        let _ = app.update(Message::ToggleOsc52Copy);
+        assert!(!app.settings_store.current().osc52_copy);
+        assert!(
+            app.terminals
+                .values()
+                .all(|t| !t.screen.osc52_copy_enabled())
+        );
+        let _ = app.update(Message::ToggleOsc52Copy);
+        assert!(app.settings_store.current().osc52_copy);
+
+        assert!(!app.settings_store.current().editor_word_wrap);
+        let _ = app.execute_command(win, Command::ToggleWordWrap);
+        assert!(app.settings_store.current().editor_word_wrap);
+
+        // 2. Broadcast input toggles cleanly per tab.
+        assert!(!app.is_tab_broadcasting(win));
+        let _ = app.execute_command(win, Command::ToggleBroadcastInput);
+        assert!(app.is_tab_broadcasting(win));
+        let _ = app.execute_command(win, Command::ToggleBroadcastInput);
+        assert!(!app.is_tab_broadcasting(win));
+
+        // 3. Editor Go to Line & multi-cursor AddNextOccurrence + Escape cleanup.
+        fs::write(&file_path, "alpha beta\nalpha gamma\nalpha delta\n").unwrap();
+        let (did, _) = app
+            .open_local_file(win, &file_path)
+            .expect("open test file");
+        let _ = app.execute_command(win, Command::GoToLine);
+        app.edit_bottom_bar(win, BarEdit::Insert("2:3"));
+        let bar = std::mem::take(&mut app.windows_ui.get_mut(&win).unwrap().bar);
+        let _ = app.submit_bottom_bar(win, bar, false);
+        assert_eq!(app.editors[&did].doc.cursor_line_col_1based(), (2, 3));
+
+        // AddNextOccurrence selects `alpha`, then adds the remaining 2 occurrences.
+        let _ = app.execute_command(win, Command::AddNextOccurrence);
+        let _ = app.execute_command(win, Command::AddNextOccurrence);
+        let _ = app.execute_command(win, Command::AddNextOccurrence);
+        assert_eq!(app.editors[&did].doc.all_selections().len(), 3);
+        // Escape collapses extra cursors without closing the editor.
+        let _ = app.handle_editor_key(
+            win,
+            did,
+            Key::Named(Named::Escape),
+            Modifiers::empty(),
+            None,
+        );
+        assert!(!app.editors[&did].doc.has_extra_cursors());
+
+        // 4. SSH Tunnel add & delete through BottomBar prompt and Message handlers.
+        let _ = app.update(Message::RemoteAddHostPrompt(win));
+        app.edit_bottom_bar(
+            win,
+            BarEdit::Insert("TunnelBox | ops@10.0.0.5:2222 | agent"),
+        );
+        let bar = std::mem::take(&mut app.windows_ui.get_mut(&win).unwrap().bar);
+        let _ = app.submit_bottom_bar(win, bar, false);
+        let host_id = app.ssh_host_store.hosts()[0].id.clone();
+
+        let _ = app.update(Message::RemoteAddTunnelPrompt(win, host_id.clone()));
+        app.edit_bottom_bar(win, BarEdit::Insert("L 5432:127.0.0.1:5432"));
+        let bar = std::mem::take(&mut app.windows_ui.get_mut(&win).unwrap().bar);
+        let _ = app.submit_bottom_bar(win, bar, false);
+        assert_eq!(app.ssh_host_store.get(&host_id).unwrap().tunnels.len(), 1);
+        let tid = app.ssh_host_store.get(&host_id).unwrap().tunnels[0]
+            .id
+            .clone();
+        let _ = app.update(Message::RemoteDeleteTunnel(win, host_id.clone(), tid));
+        assert!(app.ssh_host_store.get(&host_id).unwrap().tunnels.is_empty());
     }
 }

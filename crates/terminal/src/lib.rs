@@ -1,4 +1,5 @@
 //! One PTY owner and one persistent VT parser per terminal.
+mod kitty;
 mod links;
 mod screen;
 mod session;
@@ -11,6 +12,6 @@ pub use links::{
 pub use screen::{Screen, Size, palette};
 pub use session::{Batch, Launch, Output, Session};
 pub use sixel::{
-    ImageSpan, MAX_IMAGES_PER_SCREEN, MAX_SIXEL_HEIGHT, MAX_SIXEL_WIDTH, OscEditRequest,
-    TerminalImage,
+    CompletedCommand, ImageSpan, MAX_IMAGES_PER_SCREEN, MAX_SIXEL_HEIGHT, MAX_SIXEL_WIDTH,
+    OscEditRequest, PromptEvent, PromptMark, TerminalImage, TerminalNotification,
 };

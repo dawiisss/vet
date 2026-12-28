@@ -1,7 +1,7 @@
 use crate::{
     app::{EditorPane, Message},
     chrome_ui::ContextMenuKind,
-    theme_ui::to_iced,
+    theme_ui::{to_iced, to_iced_alpha},
     ui_style::glyph,
 };
 use iced::{
@@ -23,6 +23,7 @@ pub struct EditorSurface<'a> {
     pub doc_id: DocumentId,
     pub editor: &'a EditorPane,
     pub focused: bool,
+    pub word_wrap: bool,
     pub font_size: f32,
     pub palette: ThemePalette,
 }
@@ -30,6 +31,16 @@ pub struct EditorSurface<'a> {
 const PAD_X: f32 = 10.0;
 const PAD_Y: f32 = 8.0;
 const GUTTER_GAP: f32 = 12.0;
+
+#[derive(Clone, Copy, Debug)]
+struct VisualRow {
+    line_idx: usize,
+    /// Starting visual column (in expanded tab spaces) within `line_idx`.
+    col_start: usize,
+    /// Exclusive ending visual column within `line_idx` (`usize::MAX` when unwrapped).
+    col_end: usize,
+    is_first: bool,
+}
 
 fn token_color(palette: &ThemePalette, kind: TokenKind) -> Color {
     match kind {
@@ -91,6 +102,55 @@ fn expand_tabs(s: &str) -> String {
     s.replace('\t', "    ")
 }
 
+fn build_visual_rows(
+    doc: &vet_editor::Document,
+    start_line: usize,
+    visible_rows: usize,
+    wrap_cols: usize,
+    word_wrap: bool,
+) -> Vec<VisualRow> {
+    let line_count = doc.line_count();
+    let mut rows = Vec::with_capacity(visible_rows);
+    let wrap_w = wrap_cols.max(8);
+    let mut line_idx = start_line.min(line_count.saturating_sub(1));
+    while line_idx < line_count && rows.len() < visible_rows {
+        if !word_wrap {
+            rows.push(VisualRow {
+                line_idx,
+                col_start: 0,
+                col_end: usize::MAX,
+                is_first: true,
+            });
+        } else {
+            let line = doc.line(line_idx).unwrap_or("");
+            let total_cols = visual_cols(line);
+            if total_cols <= wrap_w {
+                rows.push(VisualRow {
+                    line_idx,
+                    col_start: 0,
+                    col_end: wrap_w,
+                    is_first: true,
+                });
+            } else {
+                let mut col = 0usize;
+                let mut first = true;
+                while col < total_cols && rows.len() < visible_rows {
+                    rows.push(VisualRow {
+                        line_idx,
+                        col_start: col,
+                        col_end: col + wrap_w,
+                        is_first: first,
+                    });
+                    col += wrap_w;
+                    first = false;
+                }
+            }
+        }
+        line_idx += 1;
+    }
+    rows
+}
+
 impl Widget<Message, Theme, Renderer> for EditorSurface<'_> {
     fn size(&self) -> Size<Length> {
         Size::new(Length::Fill, Length::Fill)
@@ -115,6 +175,7 @@ impl Widget<Message, Theme, Renderer> for EditorSurface<'_> {
         let (char_w, line_h) = cell_metrics(self.font_size);
         let visible_lines = ((bounds.height - 2.0 * PAD_Y) / line_h).floor().max(1.0) as usize;
         let gutter_w = gutter_width(self.editor.doc.line_count(), char_w);
+        let max_cols = ((bounds.width - gutter_w - 4.0) / char_w).floor().max(8.0) as usize;
 
         match event {
             Event::Window(window::Event::RedrawRequested(_)) => {
@@ -132,7 +193,7 @@ impl Widget<Message, Theme, Renderer> for EditorSurface<'_> {
                     let col = visual_cols(&line_str[..cur.col.min(line_str.len())]);
                     shell.request_input_method(&InputMethod::Enabled {
                         cursor: Rectangle {
-                            x: bounds.x + gutter_w + col as f32 * char_w,
+                            x: bounds.x + gutter_w + (col % max_cols.max(1)) as f32 * char_w,
                             y: bounds.y + PAD_Y + rel_line as f32 * line_h,
                             width: char_w,
                             height: line_h,
@@ -172,7 +233,14 @@ impl Widget<Message, Theme, Renderer> for EditorSurface<'_> {
                 };
                 match e {
                     mouse::Event::ButtonPressed(mouse::Button::Left) => {
-                        let pos = self.point_to_pos(local, gutter_w, char_w, line_h);
+                        let pos = self.point_to_pos(
+                            local,
+                            gutter_w,
+                            char_w,
+                            line_h,
+                            visible_lines,
+                            max_cols,
+                        );
                         shell.publish(Message::FocusPane(self.window, self.pane));
                         shell.publish(Message::EditorClick {
                             window: self.window,
@@ -195,7 +263,14 @@ impl Widget<Message, Theme, Renderer> for EditorSurface<'_> {
                         shell.capture_event();
                     }
                     mouse::Event::CursorMoved { .. } if self.editor.selecting => {
-                        let pos = self.point_to_pos(local, gutter_w, char_w, line_h);
+                        let pos = self.point_to_pos(
+                            local,
+                            gutter_w,
+                            char_w,
+                            line_h,
+                            visible_lines,
+                            max_cols,
+                        );
                         shell.publish(Message::EditorDrag {
                             window: self.window,
                             doc: self.doc_id,
@@ -267,6 +342,8 @@ impl Widget<Message, Theme, Renderer> for EditorSurface<'_> {
         let caret_color = to_iced(palette.cursor);
         let gutter_fg = to_iced(palette.muted());
         let gutter_active_fg = to_iced(palette.accent);
+        let bracket_bg = to_iced_alpha(palette.accent, 0.22);
+        let bracket_border = to_iced_alpha(palette.accent, 0.75);
 
         fill_rect(renderer, bounds, bg);
         fill_rect(
@@ -278,18 +355,26 @@ impl Widget<Message, Theme, Renderer> for EditorSurface<'_> {
             gutter_bg,
         );
 
-        let (sel_start, sel_end) = doc.selection().ordered();
-        let has_sel = !doc.selection().is_empty();
+        let all_selections = doc.all_selections();
         let cursor = doc.cursor();
+        let bracket_pair = doc.matching_bracket();
         let visible_rows = ((bounds.height - PAD_Y) / line_h).ceil().max(1.0) as usize;
+        let max_cols = ((bounds.width - gutter_w - 4.0) / char_w).floor().max(1.0) as usize;
         let start_line = doc.scroll_line.min(line_count.saturating_sub(1));
-        let end_line = (start_line + visible_rows).min(line_count);
+        let visual_rows =
+            build_visual_rows(doc, start_line, visible_rows, max_cols, self.word_wrap);
         let digits = line_count.max(1).to_string().len().max(3);
 
         renderer.with_layer(bounds, |renderer| {
-            for (row_idx, line_idx) in (start_line..end_line).enumerate() {
+            for (row_idx, vrow) in visual_rows.iter().enumerate() {
                 let y = bounds.y + PAD_Y + row_idx as f32 * line_h;
+                let line_idx = vrow.line_idx;
                 let line = doc.line(line_idx).unwrap_or("");
+                let row_end_limit = if self.word_wrap {
+                    vrow.col_end
+                } else {
+                    vrow.col_start + max_cols
+                };
 
                 if line_idx == cursor.line {
                     fill_rect(
@@ -304,21 +389,30 @@ impl Widget<Message, Theme, Renderer> for EditorSurface<'_> {
                     );
                 }
 
-                // Line number in gutter
-                let num = format!("{:>width$}", line_idx + 1, width = digits);
-                renderer.fill_text(
-                    glyph(num, Font::MONOSPACE, self.font_size * 0.9, line_h),
-                    Point::new(bounds.x + PAD_X, y + 1.0),
-                    if line_idx == cursor.line {
-                        gutter_active_fg
-                    } else {
-                        gutter_fg
-                    },
-                    bounds,
-                );
+                // Line number in gutter (only on the first visual row of a wrapped line).
+                if vrow.is_first {
+                    let num = format!("{:>width$}", line_idx + 1, width = digits);
+                    renderer.fill_text(
+                        glyph(num, Font::MONOSPACE, self.font_size * 0.9, line_h),
+                        Point::new(bounds.x + PAD_X, y + 1.0),
+                        if line_idx == cursor.line {
+                            gutter_active_fg
+                        } else {
+                            gutter_fg
+                        },
+                        bounds,
+                    );
+                }
 
-                // Selection highlight on this line
-                if has_sel && line_idx >= sel_start.line && line_idx <= sel_end.line {
+                // Selection highlights for all active cursors on this visual row.
+                for sel in &all_selections {
+                    if sel.is_empty() {
+                        continue;
+                    }
+                    let (sel_start, sel_end) = sel.ordered();
+                    if line_idx < sel_start.line || line_idx > sel_end.line {
+                        continue;
+                    }
                     let s_col = if line_idx == sel_start.line {
                         visual_cols(&line[..sel_start.col.min(line.len())])
                     } else {
@@ -329,13 +423,17 @@ impl Widget<Message, Theme, Renderer> for EditorSurface<'_> {
                     } else {
                         visual_cols(line) + 1
                     };
-                    if e_col > s_col {
+                    let clamped_s = s_col.max(vrow.col_start);
+                    let clamped_e = e_col.min(row_end_limit);
+                    if clamped_e > clamped_s {
                         fill_rect(
                             renderer,
                             Rectangle {
-                                x: bounds.x + gutter_w + s_col as f32 * char_w,
+                                x: bounds.x
+                                    + gutter_w
+                                    + (clamped_s - vrow.col_start) as f32 * char_w,
                                 y,
-                                width: (e_col - s_col) as f32 * char_w,
+                                width: (clamped_e - clamped_s) as f32 * char_w,
                                 height: line_h,
                             },
                             selection_bg,
@@ -343,37 +441,90 @@ impl Widget<Message, Theme, Renderer> for EditorSurface<'_> {
                     }
                 }
 
-                // Syntax-highlighted tokens (clipped to visible pane columns so narrow panes never bleed on tiny-skia)
-                let max_cols = ((bounds.width - gutter_w - 4.0) / char_w).floor().max(0.0) as usize;
+                // Matching bracket pair highlight.
+                if let Some((b1, b2)) = bracket_pair {
+                    for bpos in [b1, b2] {
+                        if bpos.line == line_idx {
+                            let b_col = visual_cols(&line[..bpos.col.min(line.len())]);
+                            if b_col >= vrow.col_start && b_col < row_end_limit {
+                                let bx =
+                                    bounds.x + gutter_w + (b_col - vrow.col_start) as f32 * char_w;
+                                renderer.fill_quad(
+                                    renderer::Quad {
+                                        bounds: Rectangle {
+                                            x: bx,
+                                            y: y + 1.0,
+                                            width: char_w,
+                                            height: (line_h - 2.0).max(2.0),
+                                        },
+                                        border: iced::Border::default()
+                                            .color(bracket_border)
+                                            .width(1),
+                                        ..Default::default()
+                                    },
+                                    bracket_bg,
+                                );
+                            }
+                        }
+                    }
+                }
+
+                // Syntax-highlighted tokens sliced cleanly to [vrow.col_start..row_end_limit).
                 let mut col_offset = 0usize;
                 for token in highlight_line(doc.language(), line) {
-                    if col_offset >= max_cols {
+                    if col_offset >= row_end_limit {
                         break;
                     }
                     let seg = &line[token.range];
                     let expanded = expand_tabs(seg);
                     let width_cols = expanded.chars().count();
-                    let remaining = max_cols - col_offset;
-                    let draw_str: String = if width_cols > remaining {
-                        expanded.chars().take(remaining).collect()
-                    } else {
-                        expanded
-                    };
-                    if !draw_str.trim().is_empty() {
-                        renderer.fill_text(
-                            glyph(draw_str, Font::MONOSPACE, self.font_size, line_h),
-                            Point::new(bounds.x + gutter_w + col_offset as f32 * char_w, y),
-                            token_color(palette, token.kind),
-                            bounds,
-                        );
+                    let tok_end = col_offset + width_cols;
+                    if tok_end > vrow.col_start && col_offset < row_end_limit {
+                        let skip = vrow.col_start.saturating_sub(col_offset);
+                        let draw_start = col_offset.max(vrow.col_start);
+                        let take_n = row_end_limit.saturating_sub(draw_start);
+                        let draw_str: String = expanded.chars().skip(skip).take(take_n).collect();
+                        if !draw_str.trim().is_empty() {
+                            renderer.fill_text(
+                                glyph(draw_str, Font::MONOSPACE, self.font_size, line_h),
+                                Point::new(
+                                    bounds.x
+                                        + gutter_w
+                                        + (draw_start - vrow.col_start) as f32 * char_w,
+                                    y,
+                                ),
+                                token_color(palette, token.kind),
+                                bounds,
+                            );
+                        }
                     }
-                    col_offset += width_cols;
+                    col_offset = tok_end;
                 }
 
-                // Caret on active line
-                if line_idx == cursor.line {
-                    let c_col = visual_cols(&line[..cursor.col.min(line.len())]);
-                    let caret_x = bounds.x + gutter_w + c_col as f32 * char_w;
+                // Carets for all active cursors on this visual row.
+                for sel in &all_selections {
+                    let cpos = sel.head;
+                    if cpos.line != line_idx {
+                        continue;
+                    }
+                    let c_col = visual_cols(&line[..cpos.col.min(line.len())]);
+                    let in_row = if !self.word_wrap {
+                        c_col < row_end_limit
+                    } else {
+                        c_col >= vrow.col_start
+                            && (c_col < vrow.col_end
+                                || (c_col == vrow.col_end
+                                    && c_col == visual_cols(line)
+                                    && row_idx + 1 >= visual_rows.len()
+                                    || visual_rows
+                                        .get(row_idx + 1)
+                                        .is_none_or(|n| n.line_idx != line_idx)))
+                    };
+                    if !in_row {
+                        continue;
+                    }
+                    let rel_col = c_col.saturating_sub(vrow.col_start);
+                    let caret_x = bounds.x + gutter_w + rel_col as f32 * char_w;
                     if self.focused {
                         fill_rect(
                             renderer,
@@ -385,7 +536,7 @@ impl Widget<Message, Theme, Renderer> for EditorSurface<'_> {
                             },
                             caret_color,
                         );
-                    } else {
+                    } else if cpos == cursor {
                         renderer.fill_quad(
                             renderer::Quad {
                                 bounds: Rectangle {
@@ -407,13 +558,38 @@ impl Widget<Message, Theme, Renderer> for EditorSurface<'_> {
 }
 
 impl EditorSurface<'_> {
-    fn point_to_pos(&self, local: Point, gutter_w: f32, char_w: f32, line_h: f32) -> Position {
+    fn point_to_pos(
+        &self,
+        local: Point,
+        gutter_w: f32,
+        char_w: f32,
+        line_h: f32,
+        visible_rows: usize,
+        max_cols: usize,
+    ) -> Position {
         let rel_row = ((local.y - PAD_Y).max(0.0) / line_h).floor() as usize;
-        let line_idx = (self.editor.doc.scroll_line + rel_row)
-            .min(self.editor.doc.line_count().saturating_sub(1));
-        let line = self.editor.doc.line(line_idx).unwrap_or("");
-        let target_col = ((local.x - gutter_w).max(0.0) / char_w).round() as usize;
+        if !self.word_wrap {
+            let line_idx = (self.editor.doc.scroll_line + rel_row)
+                .min(self.editor.doc.line_count().saturating_sub(1));
+            let line = self.editor.doc.line(line_idx).unwrap_or("");
+            let target_col = ((local.x - gutter_w).max(0.0) / char_w).round() as usize;
+            let byte_col = visual_col_to_byte(line, target_col);
+            return Position::new(line_idx, byte_col);
+        }
+        let rows = build_visual_rows(
+            &self.editor.doc,
+            self.editor.doc.scroll_line,
+            visible_rows.max(rel_row + 1),
+            max_cols,
+            true,
+        );
+        let Some(vrow) = rows.get(rel_row).or_else(|| rows.last()) else {
+            return Position::new(0, 0);
+        };
+        let line = self.editor.doc.line(vrow.line_idx).unwrap_or("");
+        let local_col = ((local.x - gutter_w).max(0.0) / char_w).round() as usize;
+        let target_col = vrow.col_start + local_col.min(max_cols);
         let byte_col = visual_col_to_byte(line, target_col);
-        Position::new(line_idx, byte_col)
+        Position::new(vrow.line_idx, byte_col)
     }
 }

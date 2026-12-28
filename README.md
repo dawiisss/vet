@@ -193,7 +193,13 @@ All shortcuts can be customized in `config.json5` (including editor-only and ter
 | `Ctrl+O` | Open File in Code Editor |
 | `Ctrl+S` | Save File (in Code Editor) |
 | `Ctrl+H` | Find and Replace (in Code Editor) |
+| `Ctrl+G` | Go to Line (`line` or `line:col`, in Code Editor) |
+| `Ctrl+D` | Add Cursor to Next Occurrence (in Code Editor; `Esc` collapses) |
+| `Alt+Z` | Toggle Soft Word Wrap (in Code Editor) |
 | `Ctrl+F` | Find in Terminal Scrollback |
+| `Ctrl+Shift+B` | Toggle Broadcast Input to All Split Panes in Active Tab |
+| `Ctrl+Shift+Up` / `Down` | Jump to Previous / Next Shell Prompt (`OSC 133`, in Terminal) |
+| `Ctrl+Shift+Y` | Copy Last Command Output (`OSC 133`, in Terminal) |
 | `Ctrl+Plus` / `Ctrl+Minus` / `Ctrl+0` | Zoom In / Zoom Out / Reset Font Size |
 | `Ctrl+Shift+F` | Toggle Fullscreen Mode |
 | `Ctrl+Shift+W` | Close Window |

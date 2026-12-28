@@ -36,6 +36,7 @@ pub struct Surface<'a> {
     pub opacity: f32,
     pub cursor_style: CursorPreference,
     pub cursor_visible: bool,
+    pub broadcasting: bool,
     pub modifiers: keyboard::Modifiers,
     pub cwd: PathBuf,
 }
@@ -480,7 +481,7 @@ impl Widget<Message, Theme, Renderer> for Surface<'_> {
                 }
             }
 
-            // Render decoded Sixel images anchored to their scrolling grid line.
+            // Render decoded Sixel and Kitty graphics images anchored to their scrolling grid line.
             if !term
                 .screen
                 .term
@@ -489,6 +490,33 @@ impl Widget<Message, Theme, Renderer> for Surface<'_> {
             {
                 let display_offset = content.display_offset as i32;
                 let max_vis_y = bounds.y + bounds.height;
+                // Subtle left-edge semantic prompt markers (OSC 133).
+                let ok_color = to_iced(palette.ansi[2]);
+                let err_color = to_iced(palette.ansi[1]);
+                let pending_color = to_iced_alpha(palette.accent, 0.7);
+                for mark in &term.screen.prompts {
+                    let viewport_row = mark.prompt_line + display_offset;
+                    if viewport_row < 0 || viewport_row >= i32::from(term.screen.size.rows) {
+                        continue;
+                    }
+                    let py = bounds.y + PAD + viewport_row as f32 * height;
+                    let marker_color = match mark.exit_code {
+                        Some(0) => ok_color,
+                        Some(_) => err_color,
+                        None => pending_color,
+                    };
+                    rect(
+                        renderer,
+                        Rectangle {
+                            x: bounds.x + 2.0,
+                            y: py + 2.0,
+                            width: 3.0,
+                            height: (height - 4.0).max(3.0),
+                        },
+                        marker_color,
+                    );
+                }
+
                 for img in &term.screen.images {
                     let viewport_row = img.anchor_line + display_offset;
                     let base_x = bounds.x + PAD + img.anchor_col as f32 * width;
@@ -514,6 +542,20 @@ impl Widget<Message, Theme, Renderer> for Surface<'_> {
                         );
                     }
                 }
+            }
+
+            // Distinct warning border when synchronized broadcast input is active on this tab.
+            if self.broadcasting {
+                renderer.fill_quad(
+                    renderer::Quad {
+                        bounds,
+                        border: iced::Border::default()
+                            .color(to_iced_alpha(palette.ansi[3], 0.85))
+                            .width(2),
+                        ..Default::default()
+                    },
+                    Color::TRANSPARENT,
+                );
             }
         });
     }

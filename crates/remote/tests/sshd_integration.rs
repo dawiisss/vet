@@ -183,6 +183,7 @@ impl DisposableSshd {
             auth_type: SshAuthType::Key,
             private_key_path: Some(key_path.display().to_string()),
             has_keyring_secret: false,
+            tunnels: Vec::new(),
         }
     }
 }

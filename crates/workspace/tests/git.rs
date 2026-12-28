@@ -202,3 +202,81 @@ fn commit_graph_branches_checkout_push_and_pull_against_local_bare_remote() {
     git_checkout(&local, "feature-x").unwrap();
     assert_eq!(git_status(&local).unwrap().branch, "feature-x");
 }
+
+#[test]
+fn git_branch_create_delete_stash_lifecycle_and_hunk_staging() {
+    use vet_workspace::{
+        git_create_branch, git_delete_branch, git_discard_hunk, git_stage_hunk, git_stash_apply,
+        git_stash_drop, git_stash_list, git_stash_pop, git_stash_push, git_unstage_hunk,
+    };
+
+    let base = tempdir().unwrap();
+    let (local, _) = init_repo_with_bare_remote(base.path());
+
+    // 1. Create and delete branch.
+    git_create_branch(&local, "feat/hunks", true).unwrap();
+    assert_eq!(git_status(&local).unwrap().branch, "feat/hunks");
+    git_checkout(&local, "main").unwrap();
+    git_delete_branch(&local, "feat/hunks", false).unwrap();
+    assert!(
+        !git_branches(&local)
+            .unwrap()
+            .iter()
+            .any(|b| b.name == "feat/hunks")
+    );
+
+    // 2. Multi-hunk file: stage hunk 0 only, verify hunk 1 remains unstaged, unstage hunk 0, discard hunk 1.
+    let mut initial_lines: Vec<String> = (1..=30).map(|i| format!("line {i}")).collect();
+    let initial = initial_lines.join("\n") + "\n";
+    fs::write(local.join("multi.txt"), &initial).unwrap();
+    git_stage(&local, &["multi.txt".to_owned()]).unwrap();
+    git_commit(&local, "Add multi.txt").unwrap();
+
+    initial_lines[1] = "line 2 edited".to_owned();
+    initial_lines[27] = "line 28 edited".to_owned();
+    fs::write(local.join("multi.txt"), initial_lines.join("\n") + "\n").unwrap();
+
+    let diff = git_diff(&local, "multi.txt", false, false).unwrap();
+    assert_eq!(diff.hunks.len(), 2);
+
+    git_stage_hunk(&local, &diff.hunks[0].patch).unwrap();
+    let staged_diff = git_diff(&local, "multi.txt", true, false).unwrap();
+    assert_eq!(staged_diff.hunks.len(), 1);
+    let remaining_unstaged = git_diff(&local, "multi.txt", false, false).unwrap();
+    assert_eq!(remaining_unstaged.hunks.len(), 1);
+
+    // Unstage hunk 0 -> back to 0 staged hunks, 2 unstaged hunks.
+    git_unstage_hunk(&local, &staged_diff.hunks[0].patch).unwrap();
+    assert_eq!(
+        git_diff(&local, "multi.txt", true, false)
+            .unwrap()
+            .hunks
+            .len(),
+        0
+    );
+    let unstaged_both = git_diff(&local, "multi.txt", false, false).unwrap();
+    assert_eq!(unstaged_both.hunks.len(), 2);
+
+    // Discard hunk 1 -> only hunk 0 remains!
+    git_discard_hunk(&local, &unstaged_both.hunks[1].patch).unwrap();
+    let after_discard = git_diff(&local, "multi.txt", false, false).unwrap();
+    assert_eq!(after_discard.hunks.len(), 1);
+
+    // 3. Stash push, list, apply, drop, push again, pop.
+    git_stash_push(&local, Some("wip-edit"), false).unwrap();
+    let stashes = git_stash_list(&local).unwrap();
+    assert_eq!(stashes.len(), 1);
+    assert!(stashes[0].message.contains("wip-edit"));
+    assert!(git_status(&local).unwrap().unstaged.is_empty());
+
+    git_stash_apply(&local, 0).unwrap();
+    assert!(!git_status(&local).unwrap().unstaged.is_empty());
+    git_stash_drop(&local, 0).unwrap();
+    assert!(git_stash_list(&local).unwrap().is_empty());
+
+    git_stash_push(&local, Some("pop-me"), false).unwrap();
+    assert_eq!(git_stash_list(&local).unwrap().len(), 1);
+    git_stash_pop(&local, 0).unwrap();
+    assert!(git_stash_list(&local).unwrap().is_empty());
+    assert!(!git_status(&local).unwrap().unstaged.is_empty());
+}

@@ -12,6 +12,7 @@ workspace = true
 alacritty_terminal = { version = "0.26", default-features = false }
 portable-pty = "0.9"
 async-channel = "2"
+png = "0.18"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["process"] }

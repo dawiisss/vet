@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+
+- **Safe `OSC 52` copy-only clipboard support**: Remote SSH sessions, `tmux`, and terminal editors can copy to the system clipboard (configurable via `osc52Copy` in Settings/`config.json5`, with clipboard reads permanently disabled).
+- **`OSC 133` shell integration and background notifications**: Tracks semantic prompt/command boundaries with left-edge exit-status indicators, prompt navigation (`Ctrl+Shift+Up` / `Ctrl+Shift+Down`), one-action copy of the last command's output (`Ctrl+Shift+Y`), and alerts (`BEL`, `OSC 9`, `OSC 777`, and long-running background command completion) surfaced via tab badges, status bar notices, and desktop notifications on Linux (`terminalNotifications`).
+- **Broadcast / synchronized input across split panes**: Press `Ctrl+Shift+B` (or use the status bar / context menu) to send keystrokes and pastes simultaneously to every live terminal split in the active tab, with a clear visual border and `BROADCAST ON` indicator.
+- **Kitty Graphics Protocol**: Added bounded direct/chunked RGB (`f=24`), RGBA (`f=32`), and PNG (`f=100`) inline image rendering alongside Sixel, including capability queries (`a=q`), stored image placement (`a=p`), and deletion (`a=d`) while blocking untrusted file-path transmissions.
+- **Editor ergonomics pack**: Added Go to Line (`Ctrl+G`, supporting `line` and `line:col`), soft word wrap (`Alt+Z` / `editorWordWrap`), matching bracket highlighting (`()`, `[]`, `{}`), and VS Code-style multi-cursor selection (`Ctrl+D` for next occurrence, atomic multi-cursor editing/undo, and `Escape` to collapse extra cursors).
+- **SSH port forwarding and tunnels**: Configure local (`-L`), remote (`-R`), and dynamic SOCKS (`-D`) tunnels per saved SSH host profile, start/stop managed background `ssh -N` tunnels with strict host-key verification, and monitor or stop active tunnels from both the Connections and Listening Ports panels.
+- **Git stash, branch creation/deletion, and hunk staging**: Added `+ New Branch` and branch deletion in the Branches tab, a dedicated Stashes tab (`Stash`, `Stash +Untracked`, `Pop`, `Apply`, `Drop`), and inline `Stage Hunk`, `Unstage Hunk`, and `Discard Hunk` controls on every diff hunk.
+
 ## [2.1.0] - 2026-12-27
 
 ### Added

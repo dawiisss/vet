@@ -6,6 +6,7 @@ mod keyring;
 mod sftp;
 mod store;
 mod trust;
+mod tunnels;
 
 pub(crate) fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
     #[cfg(windows)]
@@ -44,10 +45,12 @@ pub use sftp::{
     TransferReceipt, join_remote_path, parent_remote_path,
 };
 pub use store::{
-    SshAuthType, SshHost, SshHostStore, build_alias_ssh_args, build_interactive_ssh_args,
-    parse_hosts_json, validate_hostname, validate_ssh_host, validate_username,
+    SshAuthType, SshHost, SshHostStore, SshTunnel, SshTunnelKind, build_alias_ssh_args,
+    build_interactive_ssh_args, build_tunnel_ssh_args, parse_hosts_json, validate_hostname,
+    validate_ssh_host, validate_ssh_tunnel, validate_username,
 };
 pub use trust::{
     HostKeyStore, HostPublicKey, KnownHostEntry, TrustDecision, TrustError, canonical_host_pattern,
     probe_host_keys,
 };
+pub use tunnels::{ActiveTunnelInfo, TunnelManager};

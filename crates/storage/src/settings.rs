@@ -220,6 +220,9 @@ pub struct AppSettings {
     pub history_max_mb: u32,
     pub clipboard_retention_max: usize,
     pub docker_default_shell: String,
+    pub osc52_copy: bool,
+    pub terminal_notifications: bool,
+    pub editor_word_wrap: bool,
     pub keybindings: BTreeMap<String, String>,
 }
 
@@ -249,6 +252,9 @@ impl Default for AppSettings {
             history_max_mb: 100,
             clipboard_retention_max: 100,
             docker_default_shell: "/bin/bash".to_owned(),
+            osc52_copy: true,
+            terminal_notifications: true,
+            editor_word_wrap: false,
             keybindings: BTreeMap::new(),
         }
     }
@@ -435,6 +441,21 @@ impl AppSettings {
                 settings.docker_default_shell = s.to_owned();
             }
         }
+        if let Some(v) = obj.get("osc52Copy") {
+            settings.osc52_copy = v
+                .as_bool()
+                .ok_or_else(|| "'osc52Copy' must be a boolean".to_owned())?;
+        }
+        if let Some(v) = obj.get("terminalNotifications") {
+            settings.terminal_notifications = v
+                .as_bool()
+                .ok_or_else(|| "'terminalNotifications' must be a boolean".to_owned())?;
+        }
+        if let Some(v) = obj.get("editorWordWrap") {
+            settings.editor_word_wrap = v
+                .as_bool()
+                .ok_or_else(|| "'editorWordWrap' must be a boolean".to_owned())?;
+        }
         if let Some(v) = obj.get("customThemes") {
             let map = v
                 .as_object()
@@ -549,6 +570,12 @@ impl AppSettings {
             "  clipboardRetentionMax: {},\n",
             self.clipboard_retention_max
         ));
+        out.push_str(&format!("  osc52Copy: {},\n", self.osc52_copy));
+        out.push_str(&format!(
+            "  terminalNotifications: {},\n",
+            self.terminal_notifications
+        ));
+        out.push_str(&format!("  editorWordWrap: {},\n", self.editor_word_wrap));
         out.push_str(&format!(
             "  dockerDefaultShell: {},\n",
             json5::escape_string(&self.docker_default_shell)
